@@ -21,8 +21,9 @@ Backtest:
 from core.config        import Config
 from core.logging_setup import setup_logging
 from system             import ICTSMCSystem
-
-
+from datetime import datetime
+from utils.backtester import Backtester
+import json
 def main() -> None:
     setup_logging(log_to_file=False)
 
@@ -41,15 +42,17 @@ def main() -> None:
     #     system.data_provider.disconnect()
 
     # ── BACKTEST MODE ─────────────────────────────────────────────────────────
-    # from datetime import datetime
-    # from utils.backtester import Backtester
-    # bt = Backtester(config)
-    # results = bt.run_backtest(
-    #     start_date=datetime(2024, 1, 1),
-    #     end_date=datetime(2024, 6, 1),
-    # )
-    # import json
-    # print(json.dumps(results[:5], indent=2, default=str))
+     
+     
+    #bt = Backtester(config)
+     
+    #results = bt.run_backtest(
+    #    start_date=datetime(2026, 3, 1),
+    #    end_date=datetime(2026, 6, 1),
+    #)
+     
+     
+    #print(json.dumps(results[:5], indent=2, default=str))
 
 
 if __name__ == "__main__":

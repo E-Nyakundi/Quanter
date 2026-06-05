@@ -148,9 +148,13 @@ class LiquidityDetector:
         (session may not have started yet).
         """
         df = df.copy()
-        times      = pd.to_datetime(df["time"])
-        df["_hour"] = times.dt.hour
-        df["_date"] = times.dt.date
+        # MT5 bar timestamps are UTC. Convert to Nairobi (UTC+3) before
+        # comparing against the session hours stored in config.
+        from datetime import timezone, timedelta
+        NAIROBI_TZ   = timezone(timedelta(hours=3))
+        times        = pd.to_datetime(df["time"], utc=True).dt.tz_convert(NAIROBI_TZ)
+        df["_hour"]  = times.dt.hour
+        df["_date"]  = times.dt.date
 
         def _mask_for_date(target_date):
             return (

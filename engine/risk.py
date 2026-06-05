@@ -166,7 +166,14 @@ class RiskManager:
         raw_lots = risk_amount / (sl_distance / point * value_per_point)
         lot_step = symbol_info.volume_step
         lots     = round(raw_lots / lot_step) * lot_step
-        lots     = max(symbol_info.volume_min, min(lots, symbol_info.volume_max))
+
+        # Scalp mode: hard cap at SCALP_MAX_LOTS (0.01)
+        vol_max = (
+            self.config.SCALP_MAX_LOTS
+            if self.config.MODE == "scalp"
+            else symbol_info.volume_max
+        )
+        lots     = max(symbol_info.volume_min, min(lots, vol_max))
 
         self.log.info(
             f"Lot size: {lots:.2f} | balance={account_balance:.2f}, "

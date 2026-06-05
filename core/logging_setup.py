@@ -8,7 +8,9 @@ logging.getLogger(__name__) after that.
 
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+
+NAIROBI_TZ = timezone(timedelta(hours=3))
 
 
 def setup_logging(log_to_file: bool = False, log_dir: str = "logs") -> None:
@@ -27,7 +29,7 @@ def setup_logging(log_to_file: bool = False, log_dir: str = "logs") -> None:
 
     if log_to_file:
         os.makedirs(log_dir, exist_ok=True)
-        date_str  = datetime.utcnow().strftime("%Y%m%d")
+        date_str  = datetime.now(NAIROBI_TZ).strftime("%Y%m%d")
         log_path  = os.path.join(log_dir, f"ict_smc_{date_str}.log")
         file_handler = logging.FileHandler(log_path, encoding="utf-8")
         file_handler.setFormatter(logging.Formatter(fmt, datefmt=datefmt))

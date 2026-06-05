@@ -4,18 +4,23 @@ system.py
 ICTSMCSystem — Orchestrator
 
 Composes all analytical modules and runs one full pipeline cycle per call.
-Each cycle:
-  1. Fetches multi-timeframe data from MT5
-  2. Classifies the HTF regime
-  3. Validates the Asian session range
-  4. Maps liquidity pools
-  5. Detects a liquidity sweep
-  6. Verifies sweep direction aligns with HTF bias
-  7. Confirms displacement
-  8. Locates the Order Block
-  9. Validates entry (OB/FVG zone + LTF confirmation)
-  10. Calculates SL / TP / lot size
-  11. Returns a TradeSignal (and optionally executes it)
+
+MODE ROUTING
+------------
+  swing  →  Original 7-gate ICT/SMC swing pipeline (M5 entry, H4 HTF).
+             All engine modules used: MarketStructure → Liquidity → Sweep →
+             Displacement → Entry → Risk → Executor.
+
+  scalp  →  Dedicated ScalpEngine pipeline (M1 entry, M15 trend HTF).
+             ScalpEngine owns all 7 gates internally.  The swing modules are
+             NOT called in scalp mode — the pipelines are fully independent.
+             Max lot size hard-capped at 0.01.
+
+Each mode:
+  1. Fetches multi-timeframe data from MT5 (timeframes differ by mode)
+  2. Runs the appropriate pipeline
+  3. Returns a TradeSignal
+  4. Optionally executes via TradeExecutor
 
 A single failed gate returns NO TRADE immediately.
 No state is carried between cycles except MT5 open-position status.
@@ -23,8 +28,10 @@ No state is carried between cycles except MT5 open-position status.
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import List
+
+NAIROBI_TZ = timezone(timedelta(hours=3))
 
 from core.config   import Config
 from core.models   import TradeSignal
@@ -36,6 +43,7 @@ from engine.sweep             import SweepDetector
 from engine.displacement      import DisplacementDetector
 from engine.entry             import EntryEngine
 from engine.risk              import RiskManager
+from engine.scalp_engine      import ScalpEngine
 
 from execution.data_provider  import MT5DataProvider
 from execution.executor       import TradeExecutor
@@ -52,28 +60,35 @@ class ICTSMCSystem:
         self.auto_exec = auto_execute
         self.log       = logging.getLogger(__name__)
 
+        # Shared components
         self.data_provider  = MT5DataProvider(config)
+        self.trade_executor = TradeExecutor(config)
+        self.risk_manager   = RiskManager(config)
+
+        # Swing pipeline
         self.ms_engine      = MarketStructureEngine(config)
         self.liq_detector   = LiquidityDetector(config)
         self.sweep_detector = SweepDetector(config)
         self.disp_detector  = DisplacementDetector(config)
         self.entry_engine   = EntryEngine(config)
-        self.risk_manager   = RiskManager(config)
-        self.trade_executor = TradeExecutor(config)
+
+        # Scalp pipeline
+        self.scalp_engine   = ScalpEngine(config)
 
     # ── Main cycle ────────────────────────────────────────────────────────────
 
     def run_cycle(self) -> TradeSignal:
         """Execute one full analysis cycle and return a TradeSignal."""
         sep = "=" * 70
+        mode = self.config.MODE.upper()
         self.log.info(sep)
         self.log.info(
-            f"NEW SCAN CYCLE — "
-            f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC"
+            f"NEW SCAN CYCLE [{mode}] — "
+            f"{datetime.now(NAIROBI_TZ).strftime('%Y-%m-%d %H:%M:%S')} NBI"
         )
         self.log.info(sep)
 
-        # ── 1. Multi-timeframe data ───────────────────────────────────────────
+        # ── Data fetch ────────────────────────────────────────────────────────
         data = self.data_provider.get_all_timeframes()
         for key, df in data.items():
             if df is None:
@@ -81,6 +96,49 @@ class ICTSMCSystem:
                 self.log.error(reason)
                 return TradeSignal("NO TRADE", reason)
 
+        # ── Route by mode ─────────────────────────────────────────────────────
+        if self.config.MODE == "scalp":
+            signal = self._run_scalp_pipeline(data)
+        else:
+            signal = self._run_swing_pipeline(data)
+
+        # ── Execute (if enabled) ──────────────────────────────────────────────
+        if signal.signal in ("BUY", "SELL"):
+            self._print_signal(signal)
+            if self.auto_exec:
+                self.trade_executor.send_order(signal)
+
+        return signal
+
+    # ── Scalp pipeline ────────────────────────────────────────────────────────
+
+    def _run_scalp_pipeline(self, data) -> TradeSignal:
+        """
+        Delegates entirely to ScalpEngine.
+        Data mapping for scalp mode:
+          M15 → trend classification (HTF for scalp)
+          M5  → micro-range + sweep
+          M1  → displacement, momentum, entry confirmation
+        """
+        df_m15 = data["H4"]   # In scalp mode TF_HTF = TIMEFRAME_M15, key is still "H4"
+        df_m5  = data["M15"]  # TF_ASIAN = TIMEFRAME_M5, key "M15"
+        df_m1  = data["M1"]
+
+        balance     = self.data_provider.get_account_balance()
+        symbol_info = self.data_provider.get_symbol_info()
+
+        return self.scalp_engine.run_scalp_cycle(
+            df_m15=df_m15,
+            df_m5=df_m5,
+            df_m1=df_m1,
+            balance=balance,
+            symbol_info=symbol_info,
+        )
+
+    # ── Swing pipeline ────────────────────────────────────────────────────────
+
+    def _run_swing_pipeline(self, data) -> TradeSignal:
+        """Original 7-gate ICT/SMC swing pipeline (unchanged)."""
         df_h4  = data["H4"]
         df_m15 = data["M15"]
         df_m5  = data["M5"]
@@ -100,21 +158,21 @@ class ICTSMCSystem:
             self.log.info(reason)
             return TradeSignal("NO TRADE", reason)
 
-        # ── 4. Liquidity pools (TP targets) ───────────────────────────────────
+        # ── 4. Liquidity pools ────────────────────────────────────────────────
         liq_pools  = self.liq_detector.find_liquidity_pools(df_m15, asian_range)
         htf_swings: List[float] = [
             s.price
             for s in self.ms_engine.detect_swing_points(df_h4, self.config.SWING_LOOKBACK)
         ]
 
-        # ── 5. Sweep detection ────────────────────────────────────────────────
+        # ── 5. Sweep ──────────────────────────────────────────────────────────
         sweep = self.sweep_detector.detect_sweep(df_m5, asian_range)
         if not sweep.valid:
             reason = "No valid liquidity sweep detected. NO TRADE."
             self.log.info(reason)
             return TradeSignal("NO TRADE", reason)
 
-        # ── 6. Sweep direction vs HTF bias ────────────────────────────────────
+        # ── 6. Sweep vs HTF bias ──────────────────────────────────────────────
         if sweep.direction != htf_bias:
             reason = (
                 f"Sweep direction '{sweep.direction}' conflicts with "
@@ -162,7 +220,7 @@ class ICTSMCSystem:
             f"Displacement valid | {entry_reason}"
         )
 
-        signal = TradeSignal(
+        return TradeSignal(
             signal=signal_type,
             reason=final_reason,
             entry=round(entry_price, 3),
@@ -172,14 +230,6 @@ class ICTSMCSystem:
             tp3=tp3,
             lot_size=lot_size,
         )
-
-        self._print_signal(signal)
-
-        # ── 12. Execute (if enabled) ──────────────────────────────────────────
-        if self.auto_exec:
-            self.trade_executor.send_order(signal)
-
-        return signal
 
     # ── Public entry points ───────────────────────────────────────────────────
 
