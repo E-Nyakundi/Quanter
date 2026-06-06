@@ -3,40 +3,56 @@ execution/executor.py
 =====================
 TradeExecutor — Module 7
 
-Handles all MT5 order operations:
-  - Send market orders with SL and TP1
-  - Check for existing open positions (one-trade-per-cycle enforcement)
-  - Log TP2 and TP3 as manual runner targets
+EXIT STRUCTURE (per trade)
+--------------------------
+  Hard SL   : placed beyond BOS origin (set by ScalpEngine/RiskManager)
+  Hard TP   : entry ± 2500 pts (250 pips) — sent to broker as the ceiling exit
+  Trail gap : 500 pts (50 pips) — trailing SL distance once trail is active
+  Trail act : 100 pts (10 pips) — trail activates after this profit is reached
+
+Priority of exits:
+  1. Hard SL   — price reverses to original stop (full loss)
+  2. Trail SL  — price extends, trail locks in, then reverses (partial/full profit)
+  3. Hard TP   — price reaches 2500 pts profit (broker closes; trail likely hit first)
+
+The client-side trailing stop monitor runs in a background thread polling every
+TRAIL_POLL_SECONDS, adjusting SL upward (BUY) or downward (SELL) as price extends.
+SL only ever moves in the favourable direction (ratchet — never widened).
 
 This is the only module that calls MT5 order functions.
-The analytical pipeline (ICTSMCSystem and all engine modules) never
-touches this layer — separation is intentional and must be preserved.
 """
 
 import logging
+import threading
+import time
 
 import MetaTrader5 as mt5
 
 from core.config  import Config
 from core.models  import TradeSignal
 
+POINT = 0.01   # XAUUSD: 1 point = 0.01 price units
+
 
 class TradeExecutor:
     """
-    Sends market orders to MT5 and enforces the one-trade rule.
+    Sends market orders to MT5 and manages the trailing stop monitor.
     """
 
+    # Fixed exit distances in points (can be overridden via Config in future)
+    TP_HARD_PTS   = 2500   # 250 pips — hard TP sent to broker
+    TRAIL_GAP_PTS =  500   # 50 pips  — trailing distance
+    TRAIL_ACT_PTS =  100   # 10 pips  — profit needed before trail activates
+
     def __init__(self, config: Config):
-        self.config = config
-        self.log    = logging.getLogger(__name__)
+        self.config      = config
+        self.log         = logging.getLogger(__name__)
+        self._trail_thread: threading.Thread | None = None
+        self._stop_trail  = threading.Event()
 
     # ── Public API ────────────────────────────────────────────────────────────
 
     def has_open_position(self) -> bool:
-        """
-        Return True if an open position already exists for this symbol
-        with the configured magic number.
-        """
         positions = mt5.positions_get(symbol=self.config.SYMBOL)
         if positions is None:
             return False
@@ -44,24 +60,25 @@ class TradeExecutor:
 
     def send_order(self, signal: TradeSignal) -> bool:
         """
-        Place a market order based on a confirmed TradeSignal.
-        TP1 is used as the primary exit; TP2/TP3 are logged for manual management.
-
-        Args:
-            signal: A TradeSignal with signal='BUY' or 'SELL'.
-
-        Returns:
-            True if the order was accepted by the broker, False otherwise.
+        Place a market order.
+        TP sent to broker = entry ± 2500 pts (safety ceiling).
+        Trailing stop (500 pt gap, activates at +100 pt) managed client-side.
         """
         if signal.signal not in ("BUY", "SELL"):
             self.log.warning(f"Cannot send order — signal is '{signal.signal}'")
             return False
 
         if self.has_open_position():
-            self.log.warning(
-                "Existing position detected — no new order (one trade per cycle)."
-            )
+            self.log.warning("Existing position — skipping (one trade per cycle).")
             return False
+
+        symbol_info = mt5.symbol_info(signal.entry and self.config.SYMBOL)
+        point       = symbol_info.point if symbol_info else POINT
+
+        tp_dist     = self.TP_HARD_PTS * point        # 2500 * 0.01 = 25.0
+        sign        = 1 if signal.signal == "BUY" else -1
+        hard_tp     = round(signal.entry + sign * tp_dist,
+                            symbol_info.digits if symbol_info else 2)
 
         order_type = (
             mt5.ORDER_TYPE_BUY if signal.signal == "BUY" else mt5.ORDER_TYPE_SELL
@@ -74,7 +91,7 @@ class TradeExecutor:
             "type":         order_type,
             "price":        signal.entry,
             "sl":           signal.stop_loss,
-            "tp":           signal.tp1,
+            "tp":           hard_tp,
             "deviation":    self.config.SLIPPAGE,
             "magic":        self.config.MAGIC,
             "comment":      "ICT_SMC_BOT",
@@ -91,8 +108,107 @@ class TradeExecutor:
 
         self.log.info(
             f"✅ Order PLACED | {signal.signal} {signal.lot_size} lots "
-            f"@ {signal.entry:.3f} | SL={signal.stop_loss:.3f}, "
-            f"TP1={signal.tp1:.3f} | "
-            f"TP2={signal.tp2:.3f}, TP3={signal.tp3:.3f} [manual runner targets]"
+            f"@ {signal.entry:.3f} | SL={signal.stop_loss:.3f} | "
+            f"HardTP={hard_tp:.3f} (+{self.TP_HARD_PTS}pt) | "
+            f"Trail: gap={self.TRAIL_GAP_PTS}pt act={self.TRAIL_ACT_PTS}pt"
         )
+        self._ensure_trail_running()
         return True
+
+    def start_trailing_monitor(self) -> None:
+        """Explicitly start the trailing stop monitor (e.g. on reconnect)."""
+        self._ensure_trail_running()
+
+    def stop_trailing_monitor(self) -> None:
+        self._stop_trail.set()
+        if self._trail_thread and self._trail_thread.is_alive():
+            self._trail_thread.join(timeout=10)
+        self.log.info("Trailing stop monitor stopped.")
+
+    # ── Trailing stop internals ───────────────────────────────────────────────
+
+    def _ensure_trail_running(self) -> None:
+        if self._trail_thread and self._trail_thread.is_alive():
+            return
+        self._stop_trail.clear()
+        self._trail_thread = threading.Thread(
+            target=self._trail_loop,
+            daemon=True,
+            name="TrailingStopMonitor",
+        )
+        self._trail_thread.start()
+        self.log.info(
+            f"Trail monitor started | gap={self.TRAIL_GAP_PTS}pt "
+            f"act={self.TRAIL_ACT_PTS}pt poll={self.config.TRAIL_POLL_SECONDS}s"
+        )
+
+    def _trail_loop(self) -> None:
+        poll = self.config.TRAIL_POLL_SECONDS
+        while not self._stop_trail.is_set():
+            try:
+                self._update_trailing_stops()
+            except Exception as exc:
+                self.log.warning(f"Trail loop error: {exc}")
+            self._stop_trail.wait(timeout=poll)
+
+    def _update_trailing_stops(self) -> None:
+        """
+        For every open position: compute 500-pt trailing SL and move it
+        in the favourable direction once 100 pts of profit is reached.
+        """
+        positions = mt5.positions_get(symbol=self.config.SYMBOL)
+        if not positions:
+            return
+
+        symbol_info = mt5.symbol_info(self.config.SYMBOL)
+        if symbol_info is None:
+            return
+        point = symbol_info.point
+
+        trail_gap   = self.TRAIL_GAP_PTS * point    # 500 * 0.01 = 5.0
+        activate    = self.TRAIL_ACT_PTS  * point   # 100 * 0.01 = 1.0
+
+        tick = mt5.symbol_info_tick(self.config.SYMBOL)
+        if tick is None:
+            return
+        bid, ask = tick.bid, tick.ask
+
+        for pos in positions:
+            if pos.magic != self.config.MAGIC:
+                continue
+
+            entry = pos.price_open
+
+            if pos.type == mt5.ORDER_TYPE_BUY:
+                if bid - entry < activate:
+                    continue
+                new_sl = round(bid - trail_gap, symbol_info.digits)
+                if new_sl > pos.sl:
+                    self._modify_sl(pos.ticket, new_sl, pos.tp)
+                    self.log.info(
+                        f"  📈 Trail BUY #{pos.ticket} | "
+                        f"bid={bid:.3f} SL {pos.sl:.3f}→{new_sl:.3f}"
+                    )
+
+            elif pos.type == mt5.ORDER_TYPE_SELL:
+                if entry - ask < activate:
+                    continue
+                new_sl = round(ask + trail_gap, symbol_info.digits)
+                if new_sl < pos.sl or pos.sl == 0:
+                    self._modify_sl(pos.ticket, new_sl, pos.tp)
+                    self.log.info(
+                        f"  📉 Trail SELL #{pos.ticket} | "
+                        f"ask={ask:.3f} SL {pos.sl:.3f}→{new_sl:.3f}"
+                    )
+
+    def _modify_sl(self, ticket: int, new_sl: float, tp: float) -> None:
+        request = {
+            "action":   mt5.TRADE_ACTION_SLTP,
+            "position": ticket,
+            "sl":       new_sl,
+            "tp":       tp,
+        }
+        result = mt5.order_send(request)
+        if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
+            err = result.comment if result else "None"
+            self.log.warning(f"  Trail SL modify failed (#{ticket}): {err}")

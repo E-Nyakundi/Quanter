@@ -72,9 +72,18 @@ class Config:
     MAX_RISK_PERCENT    = 1.0
     MIN_RISK_PERCENT    = 0.5
 
-    # ── Scalp hard lot cap ────────────────────────────────────────────────────
-    # Enforced in both ScalpEngine._calc_scalp_lots() and RiskManager.
-    SCALP_MAX_LOTS      = 0.01
+    # ── Trailing stop ─────────────────────────────────────────────────────────
+    # Applied to ALL open positions once in profit.
+    # 1000 points = 100 pips = 10.0 price units on XAUUSD (1 pt = 0.01 price)
+    # The trailing engine activates only after price moves TRAIL_ACTIVATE_PTS
+    # in favour, then maintains a trailing gap of TRAIL_DISTANCE_PTS.
+    TRAIL_DISTANCE_PTS  = 1000   # 100 pips — gap maintained as price extends
+    TRAIL_ACTIVATE_PTS  = 100    # activate trailing after 10 pips profit (optional guard)
+    TRAIL_POLL_SECONDS  = 5      # how often the trailing monitor checks positions
+
+    # ── Scalp hard lot cap (REMOVED — lot size now scales with balance) ────────
+    # Kept at a large value so existing clamp code in RiskManager is harmless.
+    SCALP_MAX_LOTS      = 100.0   # effectively no cap — risk % governs sizing
 
     # ── Structure thresholds (swing) ─────────────────────────────────────────
     _SWING_STRUCT = dict(
@@ -111,7 +120,7 @@ class Config:
 
     # ── Take profit R-multiple fallbacks ─────────────────────────────────────
     _SWING_TP = dict(TP1_RATIO=1.5, TP2_RATIO=3.0, TP3_RATIO=5.0)
-    _SCALP_TP = dict(TP1_RATIO=1.0, TP2_RATIO=2.0, TP3_RATIO=3.0)
+    _SCALP_TP = dict(TP1_RATIO=1.5, TP2_RATIO=3.0, TP3_RATIO=5.0)
 
     # ── MT5 execution ─────────────────────────────────────────────────────────
     SLIPPAGE            = 10

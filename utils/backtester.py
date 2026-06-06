@@ -98,9 +98,11 @@ class _HistoricalDataProvider:
 
 class Backtester:
 
-    def __init__(self, config: Config):
-        self.config = config
-        self.log    = logging.getLogger(__name__)
+    def __init__(self, config: Config, sim_balance: float = 10_000.0, leverage: int = 100):
+        self.config       = config
+        self.sim_balance  = sim_balance   # informational — used by GUI P&L simulation
+        self.leverage     = leverage      # informational — display only
+        self.log          = logging.getLogger(__name__)
 
     def run_backtest(self, start_date: datetime, end_date: datetime) -> List[Dict]:
         if not mt5.initialize():
@@ -137,6 +139,8 @@ class Backtester:
         )
 
         results: List[Dict] = []
+        # M1 data pre-fetched index for trailing simulation
+        m1_all = full_data.get("M1", pd.DataFrame())
 
         for i in range(0, len(sim_bars), BACKTEST_STEP_BARS):
             bar_time             = sim_bars["time"].iloc[i]
@@ -144,7 +148,7 @@ class Backtester:
 
             try:
                 signal = system.run_cycle()
-                results.append({
+                result_row = {
                     "time":      bar_time,
                     "signal":    signal.signal,
                     "reason":    signal.reason,
@@ -154,7 +158,19 @@ class Backtester:
                     "tp2":       signal.tp2,
                     "tp3":       signal.tp3,
                     "lot_size":  signal.lot_size,
-                })
+                    "trail_exit": None,
+                    "trail_pnl_pts": None,
+                }
+
+                # ── Trailing stop simulation (forward-walk on M5) ─────────────
+                if signal.signal in ("BUY", "SELL") and signal.entry and signal.stop_loss:
+                    trail_exit, trail_pts = self._simulate_trail(
+                        sim_bars, i, signal
+                    )
+                    result_row["trail_exit"]     = trail_exit
+                    result_row["trail_pnl_pts"]  = trail_pts
+
+                results.append(result_row)
             except Exception as exc:
                 self.log.warning(f"Cycle error at {bar_time}: {exc}")
 
@@ -285,3 +301,96 @@ class Backtester:
             return None
 
         return df
+
+    def _simulate_trail(
+        self,
+        sim_bars: "pd.DataFrame",
+        entry_bar_idx: int,
+        signal,
+    ):
+        """
+        Walk forward on M5 bars from entry_bar_idx and simulate a
+        1000-point (100-pip) trailing stop.
+
+        Logic mirrors TradeExecutor._update_trailing_stops():
+          - trail_gap  = TRAIL_DISTANCE_PTS * 0.01  (price units)
+          - activate   = TRAIL_ACTIVATE_PTS  * 0.01
+          - For BUY:  peak_price tracks the highest high seen.
+                      trailing SL = peak_price - trail_gap.
+                      Exit when bar low ≤ current trailing SL.
+          - For SELL: trough_price tracks the lowest low seen.
+                      trailing SL = trough_price + trail_gap.
+                      Exit when bar high ≥ current trailing SL.
+          - Hard SL (original stop_loss) is still respected — if hit
+            before trail activates, that is the exit.
+
+        Returns:
+            (exit_price: float, pnl_pts: float)
+            pnl_pts positive = profit, negative = loss (in XAUUSD points).
+            Returns (None, None) if forward data runs out before exit.
+        """
+        POINT       = 0.01   # XAUUSD: 1 point = 0.01 price units
+        trail_gap   = self.config.TRAIL_DISTANCE_PTS * POINT   # 10.0
+        activate    = self.config.TRAIL_ACTIVATE_PTS  * POINT  # 1.0
+
+        entry       = signal.entry
+        hard_sl     = signal.stop_loss
+        direction   = "bullish" if signal.signal == "BUY" else "bearish"
+
+        # Start scanning the bar AFTER the signal bar
+        forward = sim_bars.iloc[entry_bar_idx + 1:].reset_index(drop=True)
+        if forward.empty:
+            return None, None
+
+        peak    = entry   # highest high for BUY / lowest low for SELL
+        trail_sl = None   # activates once price moves by `activate`
+
+        for _, bar in forward.iterrows():
+            bar_high = float(bar["high"])
+            bar_low  = float(bar["low"])
+
+            if direction == "bullish":
+                # Update peak
+                if bar_high > peak:
+                    peak = bar_high
+
+                # Activate trailing stop once in profit by `activate`
+                if peak - entry >= activate:
+                    trail_sl = peak - trail_gap
+
+                # Check hard SL first (price wicked below original SL)
+                if bar_low <= hard_sl:
+                    exit_price = hard_sl
+                    pnl_pts    = round((exit_price - entry) / POINT, 1)
+                    return exit_price, pnl_pts
+
+                # Check trailing SL
+                if trail_sl is not None and bar_low <= trail_sl:
+                    exit_price = trail_sl
+                    pnl_pts    = round((exit_price - entry) / POINT, 1)
+                    return exit_price, pnl_pts
+
+            else:  # bearish / SELL
+                if bar_low < peak:
+                    peak = bar_low   # peak = lowest low for SELL
+
+                if entry - peak >= activate:
+                    trail_sl = peak + trail_gap
+
+                if bar_high >= hard_sl:
+                    exit_price = hard_sl
+                    pnl_pts    = round((entry - exit_price) / POINT, 1)
+                    return exit_price, pnl_pts
+
+                if trail_sl is not None and bar_high >= trail_sl:
+                    exit_price = trail_sl
+                    pnl_pts    = round((entry - exit_price) / POINT, 1)
+                    return exit_price, pnl_pts
+
+        # Forward data exhausted without an exit (end of backtest window)
+        last_close  = float(forward["close"].iloc[-1])
+        if direction == "bullish":
+            pnl_pts = round((last_close - entry) / POINT, 1)
+        else:
+            pnl_pts = round((entry - last_close) / POINT, 1)
+        return last_close, pnl_pts
