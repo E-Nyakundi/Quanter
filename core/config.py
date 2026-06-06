@@ -4,11 +4,17 @@ core/config.py
 Central configuration for the XAUUSD ICT/SMC trading system.
 All tuneable parameters live here — no magic numbers anywhere else.
 
-Two operating modes:
+Three operating modes:
   SWING  (default) — original multi-hour setup, M5 entry / H4 HTF
   SCALP            — dedicated micro-scalp pipeline, M1 entry / M15 trend HTF
                      Uses ScalpEngine (engine/scalp_engine.py) — a fully
                      independent strategy.  Max lot size hard-capped at 0.01.
+  FUNDED           — prop-firm / funded account mode, heavily derived from
+                     SCALP.  Risk sizing is governed by strict drawdown rules:
+                       • Max daily drawdown  < 5% of starting balance
+                       • Max alltime drawdown < 10% of starting balance
+                     Both limits are enforced per-cycle; the system returns
+                     NO TRADE immediately if either limit would be breached.
 """
 
 import MetaTrader5 as mt5
@@ -20,9 +26,9 @@ class Config:
     MAGIC               = 202401
 
     # ── Operating mode ────────────────────────────────────────────────────────
-    # Set to "scalp" to activate the dedicated scalp pipeline.
+    # Set to "scalp" or "funded" to activate the respective pipeline.
     # The GUI writes to this attribute before starting a live/backtest run.
-    MODE                = "swing"   # "swing" | "scalp"
+    MODE                = "swing"   # "swing" | "scalp" | "funded"
 
     # ── Timeframes (swing) ────────────────────────────────────────────────────
     _SWING_TFS = dict(
@@ -34,15 +40,21 @@ class Config:
     )
 
     # ── Timeframes (scalp) ────────────────────────────────────────────────────
-    # M15 = trend classification (HTF for scalp)
-    # M5  = micro-range + sweep detection
-    # M1  = displacement, momentum, micro-OB, entry confirmation
     _SCALP_TFS = dict(
-        TF_LTF   = mt5.TIMEFRAME_M1,    # M1 confirmation
-        TF_ENTRY = mt5.TIMEFRAME_M1,    # entry timeframe
-        TF_ASIAN = mt5.TIMEFRAME_M5,    # micro-range on M5
-        TF_MID   = mt5.TIMEFRAME_M5,    # same as asian for scalp context
-        TF_HTF   = mt5.TIMEFRAME_M15,   # ← SCALP HTF = M15 (trend detection)
+        TF_LTF   = mt5.TIMEFRAME_M1,
+        TF_ENTRY = mt5.TIMEFRAME_M1,
+        TF_ASIAN = mt5.TIMEFRAME_M5,
+        TF_MID   = mt5.TIMEFRAME_M5,
+        TF_HTF   = mt5.TIMEFRAME_M15,
+    )
+
+    # ── Timeframes (funded) — identical to scalp ──────────────────────────────
+    _FUNDED_TFS = dict(
+        TF_LTF   = mt5.TIMEFRAME_M1,
+        TF_ENTRY = mt5.TIMEFRAME_M1,
+        TF_ASIAN = mt5.TIMEFRAME_M5,
+        TF_MID   = mt5.TIMEFRAME_M5,
+        TF_HTF   = mt5.TIMEFRAME_M15,
     )
 
     # ── Bars to fetch (swing) ─────────────────────────────────────────────────
@@ -56,11 +68,20 @@ class Config:
 
     # ── Bars to fetch (scalp) ─────────────────────────────────────────────────
     _SCALP_BARS = dict(
-        BARS_LTF   = 200,   # M1 — enough for OB search (40 bars) + momentum BOS (20) + buffer
-        BARS_ENTRY = 200,   # M1 entry (same feed as LTF in scalp mode)
-        BARS_ASIAN = 120,   # M5 micro-range + BOS scan (80 bars used) with buffer
-        BARS_MID   = 120,   # M5 (same feed as ASIAN in scalp mode)
-        BARS_HTF   = 60,    # M15 trend — 60 bars = ~15h of history → 4–6 clean swing pairs
+        BARS_LTF   = 200,
+        BARS_ENTRY = 200,
+        BARS_ASIAN = 120,
+        BARS_MID   = 120,
+        BARS_HTF   = 60,
+    )
+
+    # ── Bars to fetch (funded) — same as scalp ────────────────────────────────
+    _FUNDED_BARS = dict(
+        BARS_LTF   = 200,
+        BARS_ENTRY = 200,
+        BARS_ASIAN = 120,
+        BARS_MID   = 120,
+        BARS_HTF   = 60,
     )
 
     # ── Session timing (Nairobi time, UTC+3) ──────────────────────────────────
@@ -72,18 +93,21 @@ class Config:
     MAX_RISK_PERCENT    = 1.0
     MIN_RISK_PERCENT    = 0.5
 
-    # ── Trailing stop ─────────────────────────────────────────────────────────
-    # Applied to ALL open positions once in profit.
-    # 1000 points = 100 pips = 10.0 price units on XAUUSD (1 pt = 0.01 price)
-    # The trailing engine activates only after price moves TRAIL_ACTIVATE_PTS
-    # in favour, then maintains a trailing gap of TRAIL_DISTANCE_PTS.
-    TRAIL_DISTANCE_PTS  = 1000   # 100 pips — gap maintained as price extends
-    TRAIL_ACTIVATE_PTS  = 100    # activate trailing after 10 pips profit (optional guard)
-    TRAIL_POLL_SECONDS  = 5      # how often the trailing monitor checks positions
+    # ── Funded account drawdown limits ────────────────────────────────────────
+    # These are enforced by the system orchestrator in funded mode.
+    # All values are percentages of the account starting balance.
+    FUNDED_MAX_DAILY_DD_PCT    = 4.5   # halt trading if daily DD >= this %
+    FUNDED_MAX_ALLTIME_DD_PCT  = 9.5   # halt trading if alltime DD >= this %
+    # Conservative risk per trade for funded mode (keeps R-chain well inside limits)
+    FUNDED_RISK_PERCENT        = 0.5   # 0.5% per trade → ~10 losses to hit 5% daily
 
-    # ── Scalp hard lot cap (REMOVED — lot size now scales with balance) ────────
-    # Kept at a large value so existing clamp code in RiskManager is harmless.
-    SCALP_MAX_LOTS      = 100.0   # effectively no cap — risk % governs sizing
+    # ── Trailing stop ─────────────────────────────────────────────────────────
+    TRAIL_DISTANCE_PTS  = 1000
+    TRAIL_ACTIVATE_PTS  = 100
+    TRAIL_POLL_SECONDS  = 5
+
+    # ── Scalp hard lot cap (effectively removed — risk % governs sizing) ──────
+    SCALP_MAX_LOTS      = 100.0
 
     # ── Structure thresholds (swing) ─────────────────────────────────────────
     _SWING_STRUCT = dict(
@@ -99,18 +123,28 @@ class Config:
     )
 
     # ── Structure thresholds (scalp) ─────────────────────────────────────────
-    # These back the fallback path in system.py only — ScalpEngine owns its
-    # own thresholds internally.  Kept here for completeness and backtester use.
-    # Values mirror ScalpEngine v3 class constants.
     _SCALP_STRUCT = dict(
         SWING_LOOKBACK         = 3,
-        MIN_RANGE_POINTS       = 5,    # lowered (M1 impulses are small)
+        MIN_RANGE_POINTS       = 5,
         SWEEP_WICK_RATIO       = 0.35,
-        DISPLACEMENT_BODY_RATIO= 0.50, # relaxed from 0.55
+        DISPLACEMENT_BODY_RATIO= 0.50,
         DISPLACEMENT_BARS      = 5,
-        DEEP_RETRACE_RATIO     = 0.70, # matches FIB_HIGH in ScalpEngine v3
-        OB_LOOKBACK            = 40,   # matches OB_SEARCH_BARS in ScalpEngine v3
-        FVG_MIN_GAP            = 0.5,  # lowered from 0.8 for M1 scale
+        DEEP_RETRACE_RATIO     = 0.70,
+        OB_LOOKBACK            = 40,
+        FVG_MIN_GAP            = 0.5,
+        LTF_CONFIRM_BARS       = 5,
+    )
+
+    # ── Structure thresholds (funded) — same as scalp ────────────────────────
+    _FUNDED_STRUCT = dict(
+        SWING_LOOKBACK         = 3,
+        MIN_RANGE_POINTS       = 5,
+        SWEEP_WICK_RATIO       = 0.35,
+        DISPLACEMENT_BODY_RATIO= 0.50,
+        DISPLACEMENT_BARS      = 5,
+        DEEP_RETRACE_RATIO     = 0.70,
+        OB_LOOKBACK            = 40,
+        FVG_MIN_GAP            = 0.5,
         LTF_CONFIRM_BARS       = 5,
     )
 
@@ -119,32 +153,41 @@ class Config:
     CHOP_THRESHOLD      = 0.35
 
     # ── Take profit R-multiple fallbacks ─────────────────────────────────────
-    _SWING_TP = dict(TP1_RATIO=1.5, TP2_RATIO=3.0, TP3_RATIO=5.0)
-    _SCALP_TP = dict(TP1_RATIO=1.5, TP2_RATIO=3.0, TP3_RATIO=5.0)
+    _SWING_TP  = dict(TP1_RATIO=1.5, TP2_RATIO=3.0, TP3_RATIO=5.0)
+    _SCALP_TP  = dict(TP1_RATIO=1.5, TP2_RATIO=3.0, TP3_RATIO=5.0)
+    _FUNDED_TP = dict(TP1_RATIO=1.5, TP2_RATIO=3.0, TP3_RATIO=5.0)
 
     # ── MT5 execution ─────────────────────────────────────────────────────────
     SLIPPAGE            = 10
     _SWING_INTERVAL     = 60
-    _SCALP_INTERVAL     = 15   # scan every 15s in scalp mode
+    _SCALP_INTERVAL     = 15
+    _FUNDED_INTERVAL    = 15   # same cadence as scalp
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Dynamic attribute resolution — returns scalp or swing value by mode
+    # Dynamic attribute resolution — returns funded / scalp / swing value
     # ─────────────────────────────────────────────────────────────────────────
 
     def __getattr__(self, name: str):
-        scalp = (object.__getattribute__(self, "MODE") == "scalp")
+        mode  = object.__getattribute__(self, "MODE")
+        funded = (mode == "funded")
+        scalp  = (mode == "scalp")
 
-        for swing_group, scalp_group in [
-            (self._SWING_TFS,    self._SCALP_TFS),
-            (self._SWING_BARS,   self._SCALP_BARS),
-            (self._SWING_STRUCT, self._SCALP_STRUCT),
-            (self._SWING_TP,     self._SCALP_TP),
+        for swing_group, scalp_group, funded_group in [
+            (self._SWING_TFS,    self._SCALP_TFS,    self._FUNDED_TFS),
+            (self._SWING_BARS,   self._SCALP_BARS,   self._FUNDED_BARS),
+            (self._SWING_STRUCT, self._SCALP_STRUCT,  self._FUNDED_STRUCT),
+            (self._SWING_TP,     self._SCALP_TP,      self._FUNDED_TP),
         ]:
-            group = scalp_group if scalp else swing_group
-            if name in group:
-                return group[name]
+            if funded and name in funded_group:
+                return funded_group[name]
+            if scalp and name in scalp_group:
+                return scalp_group[name]
+            if name in swing_group:
+                return swing_group[name]
 
         if name == "LOOP_INTERVAL":
-            return self._SCALP_INTERVAL if scalp else self._SWING_INTERVAL
+            if funded: return self._FUNDED_INTERVAL
+            if scalp:  return self._SCALP_INTERVAL
+            return self._SWING_INTERVAL
 
         raise AttributeError(f"Config has no attribute '{name}'")

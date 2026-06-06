@@ -3,28 +3,43 @@ utils/backtester.py
 ===================
 Backtester
 
-True walk-forward replay backtesting over historical MT5 data.
+True walk-forward replay backtesting over historical data.
+
+Data sources
+------------
+MT5 mode (default):
+    Fetches full history for every required timeframe from MetaTrader 5.
+    - M5/M15/H1/H4: copy_rates_range with copy_rates_from fallback.
+    - M1: fetched on-demand per step (6-month M1 range is too large for bulk).
+
+File mode (CSV / Parquet):
+    Pass a directory path via Backtester(config, data_dir="path/to/csvs").
+    The loader expects one file per timeframe, auto-detected by name pattern:
+        *M1*  or  *1m*  → M1
+        *M5*  or  *5m*  → M5
+        *M15* or  *15m* → M15
+        *H1*  or  *1h*  → H1 (optional)
+        *H4*  or  *4h*  → H4 (optional — synthesised from H1 if absent)
+    Files may be .csv or .parquet.  Required columns (case-insensitive):
+        time (or date/datetime/timestamp), open, high, low, close
+    The time column is parsed automatically; any timezone info is stripped and
+    the values are treated as UTC (display in NBI = UTC+3).
 
 Strategy
 --------
-1. Fetch the full history for every required timeframe up front.
-   - M5/M15/H1/H4: try copy_rates_range first; fall back to copy_rates_from
-     if the broker returns suspiciously few bars (Pepperstone truncates small TFs).
-   - M1: fetched on-demand per step via copy_rates_from — a 6-month M1 range
-     (~260k bars) is too large for most brokers.
-2. At each simulation step, slice each pre-fetched DataFrame so it only contains
-   bars visible at that moment — no future leakage.
-3. Inject the sliced data via _HistoricalDataProvider, a drop-in replacement
-   for MT5DataProvider that the ICTSMCSystem uses transparently.
-4. Step every BACKTEST_STEP_BARS M5 bars (default 5 = 25 min) to keep runtime
-   reasonable without skipping meaningful market moves.
+1. At each simulation step, slice each pre-fetched DataFrame so it only
+   contains bars visible at that moment — no future leakage.
+2. Step every BACKTEST_STEP_BARS M5 bars (default 5 = 25 min) to keep
+   runtime reasonable without skipping meaningful market moves.
 """
 
 import logging
+import os
+import re
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from pathlib  import Path
+from typing   import Dict, List, Optional, Tuple
 
-import MetaTrader5 as mt5
 import pandas as pd
 
 from core.config import Config
@@ -32,20 +47,125 @@ from system      import ICTSMCSystem
 
 BACKTEST_STEP_BARS = 5   # M5 bars between simulation steps
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  FILE LOADER
+# ─────────────────────────────────────────────────────────────────────────────
+
+_TF_PATTERNS: List[Tuple[str, List[str]]] = [
+    ("M1",  [r"M1\b", r"1m\b",  r"_1min",  r"1minute"]),
+    ("M5",  [r"M5\b", r"5m\b",  r"_5min",  r"5minute"]),
+    ("M15", [r"M15\b",r"15m\b", r"_15min", r"15minute"]),
+    ("H1",  [r"H1\b", r"1h\b",  r"_1hour", r"1hour"]),
+    ("H4",  [r"H4\b", r"4h\b",  r"_4hour", r"4hour"]),
+]
+
+def _detect_tf(filename: str) -> Optional[str]:
+    """Return the timeframe label for a filename, or None if unrecognised."""
+    name = Path(filename).stem.upper()
+    for label, patterns in _TF_PATTERNS:
+        for pat in patterns:
+            if re.search(pat.upper(), name):
+                return label
+    return None
+
+
+def _normalise_df(df: pd.DataFrame) -> Optional[pd.DataFrame]:
+    """
+    Lowercase column names, find the time column, parse it to datetime,
+    strip tz, ensure ohlc columns present, return a clean DataFrame.
+    """
+    df.columns = [c.lower().strip() for c in df.columns]
+
+    # Locate time column
+    time_col = None
+    for candidate in ("time", "date", "datetime", "timestamp", "open_time"):
+        if candidate in df.columns:
+            time_col = candidate
+            break
+    if time_col is None:
+        return None
+
+    df = df.rename(columns={time_col: "time"}).copy()
+    df["time"] = pd.to_datetime(df["time"], utc=False, errors="coerce")
+    # Strip tz if present (treat everything as UTC / wall-clock)
+    if hasattr(df["time"].dtype, "tz") and df["time"].dtype.tz is not None:
+        df["time"] = df["time"].dt.tz_localize(None)
+    df = df.dropna(subset=["time"])
+
+    for col in ("open", "high", "low", "close"):
+        if col not in df.columns:
+            return None
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.sort_values("time").reset_index(drop=True)
+    return df[["time", "open", "high", "low", "close"]]
+
+
+def load_data_dir(data_dir: str) -> Dict[str, pd.DataFrame]:
+    """
+    Scan *data_dir* for CSV / Parquet files and map them to timeframe labels.
+    Returns a dict keyed by TF label ("M1", "M5", ...) with cleaned DataFrames.
+    Raises FileNotFoundError if the directory is missing.
+    Warns (does not raise) for unrecognised files.
+    """
+    log = logging.getLogger(__name__)
+    p   = Path(data_dir)
+    if not p.is_dir():
+        raise FileNotFoundError(f"Data directory not found: {data_dir}")
+
+    result: Dict[str, pd.DataFrame] = {}
+    for fp in sorted(p.iterdir()):
+        if fp.suffix.lower() not in (".csv", ".parquet", ".txt"):
+            continue
+        tf = _detect_tf(fp.name)
+        if tf is None:
+            log.warning(f"  Skipped (unrecognised TF): {fp.name}")
+            continue
+        try:
+            if fp.suffix.lower() == ".parquet":
+                df = pd.read_parquet(fp)
+            else:
+                df = pd.read_csv(fp)
+            df = _normalise_df(df)
+            if df is None or df.empty:
+                log.warning(f"  Skipped (bad columns or empty): {fp.name}")
+                continue
+            result[tf] = df
+            log.info(f"  Loaded {tf}: {len(df):,} bars from {fp.name}")
+        except Exception as exc:
+            log.warning(f"  Failed to load {fp.name}: {exc}")
+
+    return result
+
+
+def _synthesise_h4(df_h1: pd.DataFrame) -> pd.DataFrame:
+    """Resample H1 data into H4 OHLC bars (fallback when H4 file is absent)."""
+    df = df_h1.set_index("time").copy()
+    h4 = df[["open", "high", "low", "close"]].resample("4h", label="left", closed="left").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last"}
+    ).dropna().reset_index()
+    return h4
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  DATA PROVIDERS
+# ─────────────────────────────────────────────────────────────────────────────
 
 class _HistoricalDataProvider:
     """
     Drop-in replacement for MT5DataProvider used during backtesting.
     Holds pre-fetched DataFrames and returns point-in-time slices
     when get_all_timeframes() is called.
-    M1 is fetched live from MT5 on each step using copy_rates_from.
+    M1 data is either pre-loaded (file mode) or fetched live from MT5 per step.
     """
 
-    def __init__(self, config: Config, full_data: Dict[str, pd.DataFrame]):
-        self.config  = config
-        self.log     = logging.getLogger(__name__)
-        self._full   = full_data
-        self._as_of: Optional[pd.Timestamp] = None
+    def __init__(self, config: Config, full_data: Dict[str, pd.DataFrame],
+                 file_mode: bool = False):
+        self.config    = config
+        self.log       = logging.getLogger(__name__)
+        self._full     = full_data
+        self._as_of:   Optional[pd.Timestamp] = None
+        self._file_mode = file_mode
 
     def connect(self)    -> bool: return True
     def disconnect(self) -> None: pass
@@ -54,6 +174,9 @@ class _HistoricalDataProvider:
         return 10_000.0
 
     def get_symbol_info(self):
+        if self._file_mode:
+            return None   # callers that need symbol_info handle None gracefully
+        import MetaTrader5 as mt5
         return mt5.symbol_info(self.config.SYMBOL)
 
     def get_all_timeframes(self) -> Dict[str, Optional[pd.DataFrame]]:
@@ -69,7 +192,6 @@ class _HistoricalDataProvider:
 
         result: Dict[str, Optional[pd.DataFrame]] = {}
 
-        # Pre-fetched timeframes: slice to point-in-time view
         for tf, cap in caps.items():
             df = self._full.get(tf)
             if df is None or df.empty:
@@ -78,45 +200,136 @@ class _HistoricalDataProvider:
             visible = df[df["time"] <= self._as_of].tail(cap).copy()
             result[tf] = visible if len(visible) >= 10 else None
 
-        # M1: fetch on-demand — copy_rates_from returns `count` bars ending at as_of
-        m1_rates = mt5.copy_rates_from(
-            self.config.SYMBOL,
-            mt5.TIMEFRAME_M1,
-            self._as_of.to_pydatetime(),
-            self.config.BARS_LTF,
-        )
-        if m1_rates is not None and len(m1_rates) >= 10:
-            df_m1         = pd.DataFrame(m1_rates)
-            df_m1["time"] = pd.to_datetime(df_m1["time"], unit="s")
-            result["M1"]  = df_m1
+        # M1 handling
+        if self._file_mode:
+            df_m1 = self._full.get("M1")
+            if df_m1 is not None and not df_m1.empty:
+                visible_m1 = df_m1[df_m1["time"] <= self._as_of].tail(self.config.BARS_LTF).copy()
+                result["M1"] = visible_m1 if len(visible_m1) >= 10 else None
+            else:
+                result["M1"] = None
         else:
-            self.log.warning(f"M1 fetch returned no data for as_of={self._as_of}")
-            result["M1"] = None
+            import MetaTrader5 as mt5
+            m1_rates = mt5.copy_rates_from(
+                self.config.SYMBOL,
+                mt5.TIMEFRAME_M1,
+                self._as_of.to_pydatetime(),
+                self.config.BARS_LTF,
+            )
+            if m1_rates is not None and len(m1_rates) >= 10:
+                df_m1         = pd.DataFrame(m1_rates)
+                df_m1["time"] = pd.to_datetime(df_m1["time"], unit="s")
+                result["M1"]  = df_m1
+            else:
+                self.log.warning(f"M1 fetch returned no data for as_of={self._as_of}")
+                result["M1"] = None
 
         return result
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  BACKTESTER
+# ─────────────────────────────────────────────────────────────────────────────
+
 class Backtester:
 
-    def __init__(self, config: Config, sim_balance: float = 10_000.0, leverage: int = 100):
+    def __init__(self, config: Config, sim_balance: float = 10_000.0,
+                 leverage: int = 100, data_dir: Optional[str] = None):
         self.config       = config
-        self.sim_balance  = sim_balance   # informational — used by GUI P&L simulation
-        self.leverage     = leverage      # informational — display only
+        self.sim_balance  = sim_balance
+        self.leverage     = leverage
+        self.data_dir     = data_dir   # if set, use file mode instead of MT5
         self.log          = logging.getLogger(__name__)
 
     def run_backtest(self, start_date: datetime, end_date: datetime) -> List[Dict]:
+        if self.data_dir:
+            return self._run_file_backtest(start_date, end_date)
+        return self._run_mt5_backtest(start_date, end_date)
+
+    # ── File-based backtest ───────────────────────────────────────────────────
+
+    def _run_file_backtest(self, start_date: datetime, end_date: datetime) -> List[Dict]:
+        self.log.info(
+            f"File backtest | {start_date.date()} → {end_date.date()} | "
+            f"data_dir={self.data_dir}"
+        )
+
+        all_data = load_data_dir(self.data_dir)
+
+        # Synthesise H4 from H1 if missing
+        if "H4" not in all_data and "H1" in all_data:
+            self.log.info("  H4 not found — synthesising from H1")
+            all_data["H4"] = _synthesise_h4(all_data["H1"])
+
+        # Synthesise H1 from M15 if missing (very rough)
+        if "H1" not in all_data and "M15" in all_data:
+            self.log.info("  H1 not found — synthesising from M15")
+            df_m15 = all_data["M15"].set_index("time")
+            h1 = df_m15[["open","high","low","close"]].resample("1h", label="left", closed="left").agg(
+                {"open":"first","high":"max","low":"min","close":"last"}
+            ).dropna().reset_index()
+            all_data["H1"] = h1
+
+        required = {"M1", "M5"}
+        missing = required - set(all_data.keys())
+        if missing:
+            self.log.error(
+                f"Required timeframes missing from data directory: {missing}. "
+                "Ensure you have M1 and M5 CSV files."
+            )
+            return []
+
+        # Filter to date range (with warmup)
+        warmup = timedelta(days=30)
+        for tf in list(all_data.keys()):
+            df = all_data[tf]
+            df = df[
+                (df["time"] >= pd.Timestamp(start_date - warmup)) &
+                (df["time"] <= pd.Timestamp(end_date))
+            ].reset_index(drop=True)
+            if df.empty:
+                self.log.warning(f"  {tf}: no bars in requested date range — skipping.")
+                all_data.pop(tf)
+            else:
+                all_data[tf] = df
+
+        system        = ICTSMCSystem(self.config, auto_execute=False)
+        hist_provider = _HistoricalDataProvider(self.config, all_data, file_mode=True)
+        system.data_provider = hist_provider
+
+        m5       = all_data.get("M5", pd.DataFrame())
+        sim_bars = m5[
+            (m5["time"] >= pd.Timestamp(start_date)) &
+            (m5["time"] <= pd.Timestamp(end_date))
+        ].reset_index(drop=True)
+
+        if sim_bars.empty:
+            self.log.error("No M5 bars in simulation window.")
+            return []
+
+        self.log.info(
+            f"M5 bars in sim window: {len(sim_bars)} | "
+            f"step every {BACKTEST_STEP_BARS} bars"
+        )
+
+        return self._run_loop(system, hist_provider, sim_bars)
+
+    # ── MT5-based backtest ────────────────────────────────────────────────────
+
+    def _run_mt5_backtest(self, start_date: datetime, end_date: datetime) -> List[Dict]:
+        import MetaTrader5 as mt5
         if not mt5.initialize():
             self.log.error(f"MT5 initialize() failed: {mt5.last_error()}")
             return []
 
         self.log.info(
-            f"Backtest | {start_date.date()} → {end_date.date()} | "
+            f"MT5 backtest | {start_date.date()} → {end_date.date()} | "
             f"symbol={self.config.SYMBOL}"
         )
 
-        warmup_days  = 30
-        fetch_start  = start_date - timedelta(days=warmup_days)
-        window_days  = (end_date - fetch_start).days + 1
+        warmup_days = 30
+        fetch_start = start_date - timedelta(days=warmup_days)
+        window_days = (end_date - fetch_start).days + 1
 
         full_data = self._fetch_all_timeframes(fetch_start, end_date, window_days)
         if full_data is None:
@@ -124,7 +337,7 @@ class Backtester:
             return []
 
         system               = ICTSMCSystem(self.config, auto_execute=False)
-        hist_provider        = _HistoricalDataProvider(self.config, full_data)
+        hist_provider        = _HistoricalDataProvider(self.config, full_data, file_mode=False)
         system.data_provider = hist_provider
 
         m5       = full_data["M5"]
@@ -138,9 +351,14 @@ class Backtester:
             f"step every {BACKTEST_STEP_BARS} bars"
         )
 
+        results = self._run_loop(system, hist_provider, sim_bars)
+        mt5.shutdown()
+        return results
+
+    # ── Shared simulation loop ────────────────────────────────────────────────
+
+    def _run_loop(self, system, hist_provider, sim_bars: pd.DataFrame) -> List[Dict]:
         results: List[Dict] = []
-        # M1 data pre-fetched index for trailing simulation
-        m1_all = full_data.get("M1", pd.DataFrame())
 
         for i in range(0, len(sim_bars), BACKTEST_STEP_BARS):
             bar_time             = sim_bars["time"].iloc[i]
@@ -149,55 +367,39 @@ class Backtester:
             try:
                 signal = system.run_cycle()
                 result_row = {
-                    "time":      bar_time,
-                    "signal":    signal.signal,
-                    "reason":    signal.reason,
-                    "entry":     signal.entry,
-                    "stop_loss": signal.stop_loss,
-                    "tp1":       signal.tp1,
-                    "tp2":       signal.tp2,
-                    "tp3":       signal.tp3,
-                    "lot_size":  signal.lot_size,
-                    "trail_exit": None,
+                    "time":          bar_time,
+                    "signal":        signal.signal,
+                    "reason":        signal.reason,
+                    "entry":         signal.entry,
+                    "stop_loss":     signal.stop_loss,
+                    "tp1":           signal.tp1,
+                    "tp2":           signal.tp2,
+                    "tp3":           signal.tp3,
+                    "lot_size":      signal.lot_size,
+                    "trail_exit":    None,
                     "trail_pnl_pts": None,
                 }
 
-                # ── Trailing stop simulation (forward-walk on M5) ─────────────
                 if signal.signal in ("BUY", "SELL") and signal.entry and signal.stop_loss:
-                    trail_exit, trail_pts = self._simulate_trail(
-                        sim_bars, i, signal
-                    )
-                    result_row["trail_exit"]     = trail_exit
-                    result_row["trail_pnl_pts"]  = trail_pts
+                    trail_exit, trail_pts = self._simulate_trail(sim_bars, i, signal)
+                    result_row["trail_exit"]    = trail_exit
+                    result_row["trail_pnl_pts"] = trail_pts
 
                 results.append(result_row)
             except Exception as exc:
                 self.log.warning(f"Cycle error at {bar_time}: {exc}")
 
-        mt5.shutdown()
-
         trades = sum(1 for r in results if r["signal"] != "NO TRADE")
         self.log.info(
-            f"Backtest complete | {len(results)} cycles evaluated | "
-            f"{trades} trade signals generated."
+            f"Backtest complete | {len(results)} cycles | "
+            f"{trades} trade signals."
         )
         return results
 
-    # ── Private helpers ───────────────────────────────────────────────────────
+    # ── MT5 fetch helpers ─────────────────────────────────────────────────────
 
-    def _fetch_all_timeframes(
-        self,
-        fetch_start:  datetime,
-        fetch_end:    datetime,
-        window_days:  int,
-    ) -> Optional[Dict[str, pd.DataFrame]]:
-        """
-        Fetch M5/M15/H1/H4 history.
-        Tries copy_rates_range first; falls back to copy_rates_from if the broker
-        returns suspiciously few bars (Pepperstone silently truncates M5 ranges).
-        """
-        # Expected bar counts for the full fetch window (trading hours only would
-        # be ~70% of this, so MIN_EXPECTED uses 20% as a very conservative floor).
+    def _fetch_all_timeframes(self, fetch_start, fetch_end, window_days):
+        import MetaTrader5 as mt5
         expected = {
             "M5":  window_days * 24 * 12,
             "M15": window_days * 24 * 4,
@@ -210,38 +412,24 @@ class Backtester:
             "H1":  mt5.TIMEFRAME_H1,
             "H4":  mt5.TIMEFRAME_H4,
         }
-
         full_data: Dict[str, pd.DataFrame] = {}
-
         for label, tf in tf_map.items():
             df = self._fetch_tf(label, tf, fetch_start, fetch_end, expected[label])
             if df is None:
                 return None
             full_data[label] = df
             self.log.info(f"  {label}: {len(df)} bars fetched.")
-
-        full_data["M1"] = pd.DataFrame()   # populated per-step
+        full_data["M1"] = pd.DataFrame()
         return full_data
 
     def _prime_history(self, tf: int, fetch_start: datetime) -> None:
-        """
-        MT5 only returns historical data it has already downloaded into the
-        terminal's local cache.  Calling copy_rates_from_pos(0, 1) on a symbol
-        that hasn't been opened yet does nothing; we need to explicitly request
-        the date we want so the terminal fetches it from the broker server.
-
-        Strategy:
-          1. Ask for 1 bar at fetch_start — this tells the terminal the earliest
-             date we need and triggers a background server sync if required.
-          2. Sleep briefly to give the terminal time to download.
-          3. Repeat up to MAX_RETRIES times, backing off each attempt.
-        """
+        import MetaTrader5 as mt5
         import time
         MAX_RETRIES = 5
         for attempt in range(1, MAX_RETRIES + 1):
             rates = mt5.copy_rates_from(self.config.SYMBOL, tf, fetch_start, 1)
             if rates is not None and len(rates) > 0:
-                return   # terminal has data for this date
+                return
             wait = attempt * 2
             self.log.info(
                 f"    Waiting for terminal history sync "
@@ -249,148 +437,82 @@ class Backtester:
             )
             time.sleep(wait)
 
-    def _fetch_tf(
-        self,
-        label:       str,
-        tf:          int,
-        fetch_start: datetime,
-        fetch_end:   datetime,
-        expected:    int,
-    ) -> Optional[pd.DataFrame]:
+    def _fetch_tf(self, label, tf, fetch_start, fetch_end, expected):
+        import MetaTrader5 as mt5
         min_expected = max(10, expected // 5)
-
-        # Prime the terminal cache for this date range before fetching
         self._prime_history(tf, fetch_start)
-
-        # --- Attempt 1: copy_rates_range ---
         rates = mt5.copy_rates_range(self.config.SYMBOL, tf, fetch_start, fetch_end)
         if rates is not None and len(rates) >= min_expected:
             df         = pd.DataFrame(rates)
             df["time"] = pd.to_datetime(df["time"], unit="s")
             return df
-
         got = len(rates) if rates is not None else 0
         self.log.warning(
             f"  {label}: copy_rates_range returned {got} bars "
             f"(need ≥{min_expected}) — trying copy_rates_from fallback."
         )
-
-        # --- Attempt 2: copy_rates_from(end_date, large_count) then filter ---
         rates = mt5.copy_rates_from(self.config.SYMBOL, tf, fetch_end, expected)
         if rates is None or len(rates) == 0:
             self.log.error(
                 f"  {label}: copy_rates_from also failed: {mt5.last_error()}\n"
-                f"  ➜ Open an XAUUSD M5 chart in MT5 manually, scroll back to "
+                f"  ➜ Open an XAUUSD chart in MT5 manually, scroll back to "
                 f"{fetch_start.date()}, then re-run the backtest."
             )
             return None
-
         df         = pd.DataFrame(rates)
         df["time"] = pd.to_datetime(df["time"], unit="s")
         df         = df[
             (df["time"] >= pd.Timestamp(fetch_start)) &
             (df["time"] <= pd.Timestamp(fetch_end))
         ].reset_index(drop=True)
-
         if len(df) == 0:
             self.log.error(
                 f"  {label}: fallback returned bars but none within "
-                f"{fetch_start.date()} – {fetch_end.date()}. "
-                "Broker may not store history that far back."
+                f"{fetch_start.date()} – {fetch_end.date()}."
             )
             return None
-
         return df
 
-    def _simulate_trail(
-        self,
-        sim_bars: "pd.DataFrame",
-        entry_bar_idx: int,
-        signal,
-    ):
-        """
-        Walk forward on M5 bars from entry_bar_idx and simulate a
-        1000-point (100-pip) trailing stop.
+    # ── Trail simulation ──────────────────────────────────────────────────────
 
-        Logic mirrors TradeExecutor._update_trailing_stops():
-          - trail_gap  = TRAIL_DISTANCE_PTS * 0.01  (price units)
-          - activate   = TRAIL_ACTIVATE_PTS  * 0.01
-          - For BUY:  peak_price tracks the highest high seen.
-                      trailing SL = peak_price - trail_gap.
-                      Exit when bar low ≤ current trailing SL.
-          - For SELL: trough_price tracks the lowest low seen.
-                      trailing SL = trough_price + trail_gap.
-                      Exit when bar high ≥ current trailing SL.
-          - Hard SL (original stop_loss) is still respected — if hit
-            before trail activates, that is the exit.
-
-        Returns:
-            (exit_price: float, pnl_pts: float)
-            pnl_pts positive = profit, negative = loss (in XAUUSD points).
-            Returns (None, None) if forward data runs out before exit.
-        """
-        POINT       = 0.01   # XAUUSD: 1 point = 0.01 price units
-        trail_gap   = self.config.TRAIL_DISTANCE_PTS * POINT   # 10.0
-        activate    = self.config.TRAIL_ACTIVATE_PTS  * POINT  # 1.0
-
-        entry       = signal.entry
-        hard_sl     = signal.stop_loss
-        direction   = "bullish" if signal.signal == "BUY" else "bearish"
-
-        # Start scanning the bar AFTER the signal bar
-        forward = sim_bars.iloc[entry_bar_idx + 1:].reset_index(drop=True)
+    def _simulate_trail(self, sim_bars, entry_bar_idx, signal):
+        POINT     = 0.01
+        trail_gap = self.config.TRAIL_DISTANCE_PTS * POINT
+        activate  = self.config.TRAIL_ACTIVATE_PTS  * POINT
+        entry     = signal.entry
+        hard_sl   = signal.stop_loss
+        direction = "bullish" if signal.signal == "BUY" else "bearish"
+        forward   = sim_bars.iloc[entry_bar_idx + 1:].reset_index(drop=True)
         if forward.empty:
             return None, None
-
-        peak    = entry   # highest high for BUY / lowest low for SELL
-        trail_sl = None   # activates once price moves by `activate`
-
+        peak     = entry
+        trail_sl = None
         for _, bar in forward.iterrows():
             bar_high = float(bar["high"])
             bar_low  = float(bar["low"])
-
             if direction == "bullish":
-                # Update peak
                 if bar_high > peak:
                     peak = bar_high
-
-                # Activate trailing stop once in profit by `activate`
                 if peak - entry >= activate:
                     trail_sl = peak - trail_gap
-
-                # Check hard SL first (price wicked below original SL)
                 if bar_low <= hard_sl:
                     exit_price = hard_sl
-                    pnl_pts    = round((exit_price - entry) / POINT, 1)
-                    return exit_price, pnl_pts
-
-                # Check trailing SL
+                    return exit_price, round((exit_price - entry) / POINT, 1)
                 if trail_sl is not None and bar_low <= trail_sl:
                     exit_price = trail_sl
-                    pnl_pts    = round((exit_price - entry) / POINT, 1)
-                    return exit_price, pnl_pts
-
-            else:  # bearish / SELL
+                    return exit_price, round((exit_price - entry) / POINT, 1)
+            else:
                 if bar_low < peak:
-                    peak = bar_low   # peak = lowest low for SELL
-
+                    peak = bar_low
                 if entry - peak >= activate:
                     trail_sl = peak + trail_gap
-
                 if bar_high >= hard_sl:
                     exit_price = hard_sl
-                    pnl_pts    = round((entry - exit_price) / POINT, 1)
-                    return exit_price, pnl_pts
-
+                    return exit_price, round((entry - exit_price) / POINT, 1)
                 if trail_sl is not None and bar_high >= trail_sl:
                     exit_price = trail_sl
-                    pnl_pts    = round((entry - exit_price) / POINT, 1)
-                    return exit_price, pnl_pts
-
-        # Forward data exhausted without an exit (end of backtest window)
-        last_close  = float(forward["close"].iloc[-1])
+                    return exit_price, round((entry - exit_price) / POINT, 1)
+        last_close = float(forward["close"].iloc[-1])
         if direction == "bullish":
-            pnl_pts = round((last_close - entry) / POINT, 1)
-        else:
-            pnl_pts = round((entry - last_close) / POINT, 1)
-        return last_close, pnl_pts
+            return last_close, round((last_close - entry) / POINT, 1)
+        return last_close, round((entry - last_close) / POINT, 1)
