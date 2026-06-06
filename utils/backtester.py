@@ -38,7 +38,7 @@ import os
 import re
 from datetime import datetime, timedelta
 from pathlib  import Path
-from typing   import Dict, List, Optional, Tuple
+from typing   import Dict, List, Optional, Tuple, ClassVar
 
 import pandas as pd
 
@@ -232,6 +232,10 @@ class _HistoricalDataProvider:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class Backtester:
+    # Class-level cache shared across all Backtester instances.
+    # Key: (symbol, mode, start_date_iso, end_date_iso)
+    # Value: dict of DataFrames keyed by TF label ("M5", "M15", "H1", "H4")
+    _data_cache: Dict[Tuple, Dict[str, "pd.DataFrame"]] = {}
 
     def __init__(self, config: Config, sim_balance: float = 10_000.0,
                  leverage: int = 100, data_dir: Optional[str] = None):
@@ -240,6 +244,19 @@ class Backtester:
         self.leverage     = leverage
         self.data_dir     = data_dir   # if set, use file mode instead of MT5
         self.log          = logging.getLogger(__name__)
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        """Discard all cached MT5 data (call when symbol or mode changes)."""
+        cls._data_cache.clear()
+
+    def _cache_key(self, fetch_start: datetime, fetch_end: datetime) -> Tuple:
+        return (
+            self.config.SYMBOL,
+            self.config.MODE,
+            fetch_start.date().isoformat(),
+            fetch_end.date().isoformat(),
+        )
 
     def run_backtest(self, start_date: datetime, end_date: datetime) -> List[Dict]:
         if self.data_dir:
@@ -331,10 +348,21 @@ class Backtester:
         fetch_start = start_date - timedelta(days=warmup_days)
         window_days = (end_date - fetch_start).days + 1
 
-        full_data = self._fetch_all_timeframes(fetch_start, end_date, window_days)
-        if full_data is None:
-            mt5.shutdown()
-            return []
+        cache_key = self._cache_key(fetch_start, end_date)
+        if cache_key in Backtester._data_cache:
+            self.log.info("📦 Using cached MT5 data (skipping re-fetch).")
+            full_data = Backtester._data_cache[cache_key]
+        else:
+            full_data = self._fetch_all_timeframes(fetch_start, end_date, window_days)
+            if full_data is None:
+                mt5.shutdown()
+                return []
+            Backtester._data_cache[cache_key] = full_data
+            self.log.info(
+                f"📥 MT5 data cached under key "
+                f"{self.config.SYMBOL}/{self.config.MODE} "
+                f"{fetch_start.date()}→{end_date.date()}"
+            )
 
         system               = ICTSMCSystem(self.config, auto_execute=False)
         hist_provider        = _HistoricalDataProvider(self.config, full_data, file_mode=False)

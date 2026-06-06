@@ -767,8 +767,11 @@ class QuanterApp(tk.Tk):
         _tag(self._left_inner, "bg2")
         self._left_inner.bind("<Configure>",
             lambda e: ic.configure(scrollregion=ic.bbox("all")))
-        ic.create_window((0, 0), window=self._left_inner, anchor="nw")
+        _left_win = ic.create_window((0, 0), window=self._left_inner, anchor="nw")
         ic.configure(yscrollcommand=sb.set)
+        # Keep inner frame stretched to the full canvas width
+        ic.bind("<Configure>",
+            lambda e: ic.itemconfigure(_left_win, width=e.width))
         ic.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
@@ -783,24 +786,65 @@ class QuanterApp(tk.Tk):
 
         inner = self._left_inner
 
-        def sec(text):
-            lbl = tk.Label(inner, text=text, bg=_t("BG2"), fg=_t("MUTED"),
-                           font=FONT_TINY)
-            _tag(lbl, "bg2", "muted")
-            lbl.pack(anchor="w", padx=14, pady=(12, 3))
-            line = tk.Frame(inner, bg=_t("BORDER"), height=1)
-            _tag(line, "border_line")
-            line.pack(fill="x", padx=10)
+        # ── Accordion section helper ──────────────────────────────────────────
+        # Matches the Adobe-style collapsed/expanded panel pattern.
+        # Returns (body_frame, toggle_fn) so callers can populate the body
+        # and optionally keep a reference to toggle programmatically.
+        def accordion(title: str, expanded: bool = True):
+            state   = {"open": expanded}
+            header  = tk.Frame(inner, bg=_t("BG3"), cursor="hand2")
+            _tag(header, "bg3")
+            header.pack(fill="x", padx=6, pady=(6, 0))
 
-        # ── Mode ──
-        sec("MODE")
+            arrow_lbl = tk.Label(
+                header,
+                text="▼" if expanded else "▶",
+                bg=_t("BG3"), fg=_t("ACCENT"),
+                font=("Courier New", 8, "bold"), padx=4,
+            )
+            _tag(arrow_lbl, "bg3", "accent")
+            arrow_lbl.pack(side="left")
+
+            title_lbl = tk.Label(
+                header, text=title,
+                bg=_t("BG3"), fg=_t("MUTED"),
+                font=("Courier New", 8, "bold"),
+            )
+            _tag(title_lbl, "bg3", "muted")
+            title_lbl.pack(side="left", pady=4)
+
+            body = tk.Frame(inner, bg=_t("BG2"))
+            _tag(body, "bg2")
+            if expanded:
+                body.pack(after=header, fill="x", padx=6, pady=(0, 2))
+            else:
+                body.pack_forget()
+
+            def toggle(_evt=None, _body=body, _header=header, _arrow=arrow_lbl, _s=state):
+                _s["open"] = not _s["open"]
+                if _s["open"]:
+                    _body.pack(after=_header, fill="x", padx=6, pady=(0, 2))
+                    _arrow.config(text="▼")
+                else:
+                    _body.pack_forget()
+                    _arrow.config(text="▶")
+                inner.update_idletasks()
+                ic.configure(scrollregion=ic.bbox("all"))
+
+            for w in (header, arrow_lbl, title_lbl):
+                w.bind("<Button-1>", toggle)
+
+            return body, toggle
+
+        # ── MODE ──────────────────────────────────────────────────────────────
+        sec_mode, _ = accordion("MODE", expanded=True)
         self._mode = tk.StringVar(value="scalp")
         for val, lbl_txt, desc in [
             ("swing",  "SWING",  "M5 entry · H4 HTF"),
             ("scalp",  "SCALP",  "M1 entry · M15 HTF"),
             ("funded", "FUNDED", "Prop-firm · DD-guarded"),
         ]:
-            row = tk.Frame(inner, bg=_t("BG2"))
+            row = tk.Frame(sec_mode, bg=_t("BG2"))
             _tag(row, "bg2")
             row.pack(fill="x", padx=10, pady=2)
             rb = tk.Radiobutton(row, text=lbl_txt, variable=self._mode, value=val,
@@ -816,10 +860,10 @@ class QuanterApp(tk.Tk):
             _tag(desc_lbl, "bg2", "muted")
             desc_lbl.pack(side="left", padx=6)
 
-        # ── Risk ──
-        sec("RISK  PER  TRADE")
+        # ── RISK ──────────────────────────────────────────────────────────────
+        sec_risk, _ = accordion("RISK  PER  TRADE", expanded=True)
         self._risk_var = tk.DoubleVar(value=0.75)
-        rrow = tk.Frame(inner, bg=_t("BG2"))
+        rrow = tk.Frame(sec_risk, bg=_t("BG2"))
         _tag(rrow, "bg2")
         rrow.pack(fill="x", padx=10, pady=(4, 0))
         self._risk_lbl = tk.Label(rrow, text="0.75%", bg=_t("BG2"),
@@ -830,7 +874,7 @@ class QuanterApp(tk.Tk):
                         font=FONT_LABEL)
         _tag(rlbl, "bg2", "text2")
         rlbl.pack(side="left")
-        risk_scale = tk.Scale(inner, from_=0.1, to=3.0, resolution=0.05,
+        risk_scale = tk.Scale(sec_risk, from_=0.1, to=3.0, resolution=0.05,
                               orient="horizontal", variable=self._risk_var,
                               bg=_t("BG2"), fg=_t("TEXT"), troughcolor=_t("BG3"),
                               highlightthickness=0, bd=0, showvalue=False, length=256,
@@ -838,8 +882,8 @@ class QuanterApp(tk.Tk):
         _tag(risk_scale, "scale_w")
         risk_scale.pack(padx=10, pady=(2, 4))
 
-        # ── Funded drawdown limits display ──
-        self._funded_frame = tk.Frame(inner, bg=_t("BG2"))
+        # Funded drawdown info (inside risk section, shown only in funded mode)
+        self._funded_frame = tk.Frame(sec_risk, bg=_t("BG2"))
         _tag(self._funded_frame, "bg2")
         self._funded_frame.pack(fill="x", padx=10, pady=2)
         funded_note = (
@@ -854,21 +898,21 @@ class QuanterApp(tk.Tk):
         self._funded_lbl.pack(anchor="w")
         self._funded_frame.pack_forget()   # shown only in funded mode
 
-        # ── Execution ──
-        sec("EXECUTION")
+        # ── EXECUTION ─────────────────────────────────────────────────────────
+        sec_exec, _ = accordion("EXECUTION", expanded=True)
         self._autoex = tk.BooleanVar(value=False)
-        chk = tk.Checkbutton(inner, text="Auto-execute live orders",
+        chk = tk.Checkbutton(sec_exec, text="Auto-execute live orders",
                              variable=self._autoex, bg=_t("BG2"), fg=_t("TEXT"),
                              selectcolor=_t("BG3"), activebackground=_t("BG2"),
                              activeforeground=_t("ACCENT"), font=FONT_LABEL)
         _tag(chk, "check_w")
         chk.pack(anchor="w", padx=12, pady=4)
 
-        # ── Data source ──
-        sec("DATA  SOURCE")
+        # ── DATA SOURCE ───────────────────────────────────────────────────────
+        sec_data, _ = accordion("DATA  SOURCE", expanded=True)
         self._data_src = tk.StringVar(value="mt5")
         for val, lbl_txt in [("mt5", "MT5 Live"), ("file", "File / CSV")]:
-            row = tk.Frame(inner, bg=_t("BG2"))
+            row = tk.Frame(sec_data, bg=_t("BG2"))
             _tag(row, "bg2")
             row.pack(fill="x", padx=10, pady=2)
             rb = tk.Radiobutton(row, text=lbl_txt, variable=self._data_src, value=val,
@@ -879,8 +923,7 @@ class QuanterApp(tk.Tk):
             _tag(rb, "radio_w")
             rb.pack(side="left")
 
-        # File picker row (shown only when file mode selected)
-        self._file_row = tk.Frame(inner, bg=_t("BG2"))
+        self._file_row = tk.Frame(sec_data, bg=_t("BG2"))
         _tag(self._file_row, "bg2")
         self._file_row.pack(fill="x", padx=10, pady=2)
         self._data_dir_var = tk.StringVar(value="")
@@ -900,21 +943,27 @@ class QuanterApp(tk.Tk):
         browse_btn.pack(side="left", padx=(4, 0))
         self._file_row.pack_forget()  # hidden by default
 
-        # ── Controls ──
-        sec("CONTROL")
-        self._btn_live = self._btn(inner, "▶  START LIVE",   _t("GREEN"),   self._start_live)
-        self._btn_bt   = self._btn(inner, "⏮  RUN BACKTEST", _t("ACCENT2"), self._start_backtest)
-        self._btn_stop = self._btn(inner, "■  STOP",          _t("RED"),     self._stop)
-        for b in [self._btn_live, self._btn_bt, self._btn_stop]:
+        # ── CONTROL ───────────────────────────────────────────────────────────
+        sec_ctrl, _ = accordion("CONTROL", expanded=True)
+        self._btn_live = self._btn(sec_ctrl, "▶  START LIVE",   _t("GREEN"),   self._start_live)
+        self._btn_bt   = self._btn(sec_ctrl, "⏮  RUN BACKTEST", _t("ACCENT2"), self._start_backtest)
+        self._btn_stop = self._btn(sec_ctrl, "■  STOP",          _t("RED"),     self._stop)
+        self._btn_clr_cache = self._btn(sec_ctrl, "🗑  CLEAR DATA CACHE", _t("MUTED"),
+                                        self._clear_bt_cache)
+        for b in [self._btn_live, self._btn_bt, self._btn_stop, self._btn_clr_cache]:
             b.pack(fill="x", padx=10, pady=2)
         self._btn_stop.config(state="disabled")
+        self._cache_lbl = tk.Label(sec_ctrl, text="Cache: empty", bg=_t("BG2"),
+                                   fg=_t("MUTED"), font=FONT_TINY)
+        _tag(self._cache_lbl, "bg2", "muted")
+        self._cache_lbl.pack(anchor="w", padx=14, pady=(0, 4))
 
-        # ── Backtest dates ──
-        sec("BACKTEST  WINDOW")
+        # ── BACKTEST WINDOW ───────────────────────────────────────────────────
+        sec_bt, _ = accordion("BACKTEST  WINDOW", expanded=True)
         self._bt_start = tk.StringVar(value="2025-01-01")
         self._bt_end   = tk.StringVar(value="2025-06-01")
         for lbl_txt, var in [("Start:", self._bt_start), ("End:", self._bt_end)]:
-            row = tk.Frame(inner, bg=_t("BG2"))
+            row = tk.Frame(sec_bt, bg=_t("BG2"))
             _tag(row, "bg2")
             row.pack(fill="x", padx=10, pady=2)
             lbl = tk.Label(row, text=lbl_txt, bg=_t("BG2"), fg=_t("TEXT2"),
@@ -923,8 +972,8 @@ class QuanterApp(tk.Tk):
             lbl.pack(side="left")
             _date_entry(row, var, var.get()).pack(side="left")
 
-        # ── Sim parameters ──
-        sec("SIMULATION  PARAMETERS")
+        # ── SIMULATION PARAMETERS ─────────────────────────────────────────────
+        sec_sim, _ = accordion("SIMULATION  PARAMETERS", expanded=False)
 
         def _entry(parent_row, default, fg_key="ACCENT", w=12):
             e = tk.Entry(parent_row, bg=_t("BG3"), fg=_t(fg_key),
@@ -947,8 +996,8 @@ class QuanterApp(tk.Tk):
             _tag(om, "optmenu")
             return om
 
-        def labeled_row(label_text, widget_factory):
-            row = tk.Frame(inner, bg=_t("BG2"))
+        def labeled_row(parent, label_text, widget_factory):
+            row = tk.Frame(parent, bg=_t("BG2"))
             _tag(row, "bg2")
             row.pack(fill="x", padx=10, pady=2)
             lbl = tk.Label(row, text=label_text, bg=_t("BG2"), fg=_t("TEXT2"),
@@ -963,19 +1012,19 @@ class QuanterApp(tk.Tk):
         def bal_factory(r):
             self._bal_entry = _entry(r, "10000", "ACCENT", w=14)
             return self._bal_entry
-        labeled_row("Bal $:", bal_factory)
+        labeled_row(sec_sim, "Bal $:", bal_factory)
 
         self._lev_var = tk.StringVar(value="1:100")
-        labeled_row("Leverage:", lambda r: _optmenu(r, self._lev_var,
+        labeled_row(sec_sim, "Leverage:", lambda r: _optmenu(r, self._lev_var,
                     ["1:50", "1:100", "1:200", "1:500", "1:1000"]))
 
         self._tp_var = tk.StringVar(value="Trail")
-        labeled_row("TP target:", lambda r: _optmenu(r, self._tp_var,
+        labeled_row(sec_sim, "TP target:", lambda r: _optmenu(r, self._tp_var,
                     ["Trail", "TP1", "TP2", "TP3"]))
 
-        # ── Win rate ──
-        sec("WIN  RATE  ASSUMPTION")
-        wr_row = tk.Frame(inner, bg=_t("BG2"))
+        # ── WIN RATE ASSUMPTION ───────────────────────────────────────────────
+        sec_wr, _ = accordion("WIN  RATE  ASSUMPTION", expanded=False)
+        wr_row = tk.Frame(sec_wr, bg=_t("BG2"))
         _tag(wr_row, "bg2")
         wr_row.pack(fill="x", padx=10, pady=(4, 0))
         wr_lbl = tk.Label(wr_row, text="Assumed WR:", bg=_t("BG2"), fg=_t("TEXT2"),
@@ -987,7 +1036,7 @@ class QuanterApp(tk.Tk):
                                 fg=_t("ACCENT2"), font=("Courier New", 10, "bold"), width=5)
         _tag(self._wr_lbl, "bg2", "accent2")
         self._wr_lbl.pack(side="right")
-        wr_scale = tk.Scale(inner, from_=30, to=80, resolution=5,
+        wr_scale = tk.Scale(sec_wr, from_=30, to=80, resolution=5,
                             orient="horizontal", variable=self._wr_var,
                             bg=_t("BG2"), fg=_t("TEXT"), troughcolor=_t("BG3"),
                             highlightthickness=0, bd=0, showvalue=False, length=256,
@@ -995,13 +1044,13 @@ class QuanterApp(tk.Tk):
         _tag(wr_scale, "scale_w")
         wr_scale.pack(padx=10, pady=(2, 4))
 
-        # ── Trail ──
-        sec("TRAILING  STOP  (pts)")
+        # ── TRAILING STOP ─────────────────────────────────────────────────────
+        sec_trail, _ = accordion("TRAILING  STOP  (pts)", expanded=False)
         for lbl_txt, attr, default, hint in [
             ("Gap:", "_trail_gap", "500", "distance"),
             ("Act:", "_trail_act", "100", "activation"),
         ]:
-            row = tk.Frame(inner, bg=_t("BG2"))
+            row = tk.Frame(sec_trail, bg=_t("BG2"))
             _tag(row, "bg2")
             row.pack(fill="x", padx=10, pady=2)
             l = tk.Label(row, text=lbl_txt, bg=_t("BG2"), fg=_t("TEXT2"),
@@ -1015,8 +1064,8 @@ class QuanterApp(tk.Tk):
             h.pack(side="left", padx=4)
             setattr(self, attr, e)
 
-        # ── Large account note ──
-        sec("LARGE ACCOUNT NOTE")
+        # ── LARGE ACCOUNT NOTE ────────────────────────────────────────────────
+        sec_note, _ = accordion("LARGE  ACCOUNT  NOTE", expanded=False)
         note = (
             "Accounts > $1M:\n"
             "  • Check broker lot limits\n"
@@ -1024,7 +1073,7 @@ class QuanterApp(tk.Tk):
             "  • Split across sub-accounts\n"
             "  • Lot sizing scales automatically"
         )
-        note_lbl = tk.Label(inner, text=note, bg=_t("BG2"), fg=_t("MUTED"),
+        note_lbl = tk.Label(sec_note, text=note, bg=_t("BG2"), fg=_t("MUTED"),
                             font=FONT_TINY, justify="left", wraplength=256,
                             padx=12, pady=4)
         _tag(note_lbl, "bg2", "muted")
@@ -1046,16 +1095,84 @@ class QuanterApp(tk.Tk):
         rf.pack(side="right", fill="y", padx=(0, 10), pady=10)
         rf.pack_propagate(False)
 
-        def sec(text):
-            lbl = tk.Label(rf, text=text, bg=_t("BG2"), fg=_t("MUTED"), font=FONT_TINY)
-            _tag(lbl, "bg2", "muted")
-            lbl.pack(anchor="w", padx=14, pady=(12, 3))
-            line = tk.Frame(rf, bg=_t("BORDER"), height=1)
-            _tag(line, "border_line")
-            line.pack(fill="x", padx=10)
+        # ── Scrollable canvas (mirrors left panel) ────────────────────────────
+        rc = tk.Canvas(rf, bg=_t("BG2"), highlightthickness=0)
+        _tag(rc, "canvas_bg2")
+        rsb = tk.Scrollbar(rf, orient="vertical", command=rc.yview)
+        _tag(rsb, "scrollbar")
+        self._right_inner = tk.Frame(rc, bg=_t("BG2"))
+        _tag(self._right_inner, "bg2")
+        self._right_inner.bind("<Configure>",
+            lambda e: rc.configure(scrollregion=rc.bbox("all")))
+        _right_win = rc.create_window((0, 0), window=self._right_inner, anchor="nw")
+        rc.configure(yscrollcommand=rsb.set)
+        # Keep inner frame stretched to the full canvas width
+        rc.bind("<Configure>",
+            lambda e: rc.itemconfigure(_right_win, width=e.width))
+        rc.pack(side="left", fill="both", expand=True)
+        rsb.pack(side="right", fill="y")
 
-        def stat(label, var, col=None, fs=18):
-            f = tk.Frame(rf, bg=_t("BG3"))
+        def _on_mw(event):
+            delta = -1 if (getattr(event, "num", 0) == 5 or
+                           getattr(event, "delta", 1) < 0) else 1
+            rc.yview_scroll(-delta, "units")
+        for widget in (rc, self._right_inner):
+            widget.bind("<MouseWheel>", _on_mw)
+            widget.bind("<Button-4>",   _on_mw)
+            widget.bind("<Button-5>",   _on_mw)
+
+        inner = self._right_inner
+
+        # ── Accordion helper (same pattern as left panel) ─────────────────────
+        def accordion(title: str, expanded: bool = True):
+            state  = {"open": expanded}
+            header = tk.Frame(inner, bg=_t("BG3"), cursor="hand2")
+            _tag(header, "bg3")
+            header.pack(fill="x", padx=6, pady=(6, 0))
+
+            arrow_lbl = tk.Label(
+                header,
+                text="▼" if expanded else "▶",
+                bg=_t("BG3"), fg=_t("ACCENT"),
+                font=("Courier New", 8, "bold"), padx=4,
+            )
+            _tag(arrow_lbl, "bg3", "accent")
+            arrow_lbl.pack(side="left")
+
+            title_lbl = tk.Label(
+                header, text=title,
+                bg=_t("BG3"), fg=_t("MUTED"),
+                font=("Courier New", 8, "bold"),
+            )
+            _tag(title_lbl, "bg3", "muted")
+            title_lbl.pack(side="left", pady=4)
+
+            body = tk.Frame(inner, bg=_t("BG2"))
+            _tag(body, "bg2")
+            if expanded:
+                body.pack(after=header, fill="x", padx=6, pady=(0, 2))
+            else:
+                body.pack_forget()
+
+            def toggle(_evt=None, _body=body, _header=header, _arrow=arrow_lbl, _s=state):
+                _s["open"] = not _s["open"]
+                if _s["open"]:
+                    _body.pack(after=_header, fill="x", padx=6, pady=(0, 2))
+                    _arrow.config(text="▼")
+                else:
+                    _body.pack_forget()
+                    _arrow.config(text="▶")
+                inner.update_idletasks()
+                rc.configure(scrollregion=rc.bbox("all"))
+
+            for w in (header, arrow_lbl, title_lbl):
+                w.bind("<Button-1>", toggle)
+
+            return body, toggle
+
+        # stat() now packs into whichever body frame is passed
+        def stat(parent, label, var, col=None, fs=18):
+            f = tk.Frame(parent, bg=_t("BG3"))
             _tag(f, "stat_box")
             f.pack(fill="x", padx=10, pady=4)
             l1 = tk.Label(f, text=label, bg=_t("BG3"), fg=_t("MUTED"), font=FONT_TINY)
@@ -1068,19 +1185,20 @@ class QuanterApp(tk.Tk):
             l2.pack(anchor="w", padx=8, pady=(0, 5))
             return l2
 
-        sec("STATISTICS")
+        # ── STATISTICS ────────────────────────────────────────────────────────
+        sec_stats, _ = accordion("STATISTICS", expanded=True)
         self._v_cycles = tk.StringVar(value="0")
         self._v_trades = tk.StringVar(value="0")
         self._v_wr     = tk.StringVar(value="—")
         self._v_mode   = tk.StringVar(value="SCALP")
-        stat("CYCLES SCANNED", self._v_cycles, _t("ACCENT2"))
-        stat("TRADE SIGNALS",  self._v_trades, _t("ACCENT"))
-        stat("WIN RATE",       self._v_wr,     _t("GREEN"))
-        stat("MODE",           self._v_mode,   _t("TEXT"), fs=14)
+        stat(sec_stats, "CYCLES SCANNED", self._v_cycles, _t("ACCENT2"))
+        stat(sec_stats, "TRADE SIGNALS",  self._v_trades, _t("ACCENT"))
+        stat(sec_stats, "WIN RATE",       self._v_wr,     _t("GREEN"))
+        stat(sec_stats, "MODE",           self._v_mode,   _t("TEXT"), fs=14)
 
-        # ── Funded drawdown gauge ──
-        sec("FUNDED  DRAWDOWN")
-        self._funded_gauge_frame = tk.Frame(rf, bg=_t("BG3"))
+        # ── FUNDED DRAWDOWN ───────────────────────────────────────────────────
+        sec_dd, _ = accordion("FUNDED  DRAWDOWN", expanded=True)
+        self._funded_gauge_frame = tk.Frame(sec_dd, bg=_t("BG3"))
         _tag(self._funded_gauge_frame, "stat_box")
         self._funded_gauge_frame.pack(fill="x", padx=10, pady=4)
 
@@ -1105,17 +1223,18 @@ class QuanterApp(tk.Tk):
             _tag(l2, "stat_box")
             l2.pack(side="left")
 
-        sec("BACKTEST  P&L")
+        # ── BACKTEST P&L ──────────────────────────────────────────────────────
+        sec_pnl, _ = accordion("BACKTEST  P&L", expanded=True)
         self._v_start = tk.StringVar(value="—")
         self._v_final = tk.StringVar(value="—")
         self._v_pnl   = tk.StringVar(value="—")
         self._v_pct   = tk.StringVar(value="—")
-        stat("START BAL",  self._v_start, _t("TEXT2"), fs=12)
-        stat("FINAL BAL",  self._v_final, _t("ACCENT"), fs=15)
-        stat("NET P&L",    self._v_pnl,   _t("GREEN"),  fs=15)
-        stat("RETURN %",   self._v_pct,   _t("YELLOW"), fs=13)
+        stat(sec_pnl, "START BAL",  self._v_start, _t("TEXT2"), fs=12)
+        stat(sec_pnl, "FINAL BAL",  self._v_final, _t("ACCENT"), fs=15)
+        stat(sec_pnl, "NET P&L",    self._v_pnl,   _t("GREEN"),  fs=15)
+        stat(sec_pnl, "RETURN %",   self._v_pct,   _t("YELLOW"), fs=13)
 
-        wl = tk.Frame(rf, bg=_t("BG3"))
+        wl = tk.Frame(sec_pnl, bg=_t("BG3"))
         _tag(wl, "stat_box")
         wl.pack(fill="x", padx=10, pady=4)
         self._v_wins = tk.StringVar(value="0")
@@ -1134,8 +1253,9 @@ class QuanterApp(tk.Tk):
         wl.columnconfigure(0, weight=1)
         wl.columnconfigure(1, weight=1)
 
-        sec("LAST SIGNAL")
-        self._last_box = tk.Frame(rf, bg=_t("BG3"))
+        # ── LAST SIGNAL ───────────────────────────────────────────────────────
+        sec_sig, _ = accordion("LAST  SIGNAL", expanded=True)
+        self._last_box = tk.Frame(sec_sig, bg=_t("BG3"))
         _tag(self._last_box, "stat_box")
         self._last_box.pack(fill="x", padx=10, pady=4)
         self._last_lines = []
@@ -1241,6 +1361,22 @@ class QuanterApp(tk.Tk):
             self._risk_lbl.config(text="0.50%")
         else:
             self._funded_frame.pack_forget()
+
+    def _clear_bt_cache(self):
+        from utils.backtester import Backtester
+        Backtester.clear_cache()
+        self._update_cache_label()
+        self._set_status("Data cache cleared.", _t("MUTED"))
+
+    def _update_cache_label(self):
+        try:
+            from utils.backtester import Backtester
+            n = len(Backtester._data_cache)
+            self._cache_lbl.config(
+                text=f"Cache: {n} entr{'y' if n == 1 else 'ies'}"
+            )
+        except Exception:
+            pass
 
     def _on_datasrc_change(self):
         if self._data_src.get() == "file":
@@ -1591,6 +1727,8 @@ class QuanterApp(tk.Tk):
                 q.put({"kind": "status", "text": f"ERROR: {exc}", "color": _t("RED")})
             finally:
                 q.put({"kind": "done"})
+                # Refresh cache label (safe to call from thread — just configures a label)
+                self.after(0, self._update_cache_label)
 
         self._run_thread = threading.Thread(target=run, daemon=True)
         self._run_thread.start()
