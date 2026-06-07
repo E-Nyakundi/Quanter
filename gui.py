@@ -679,10 +679,40 @@ class QuanterApp(tk.Tk):
         _tag(title_lbl, "bg", "accent")
         title_lbl.pack(side="left", pady=8)
 
-        sub_lbl = tk.Label(top, text="XAUUSD  ·  ICT / SMC  ·  LIQUIDITY ENGINE",
+        # ── Symbol pill switcher ──────────────────────────────────────────────
+        self._symbol_var = tk.StringVar(value="XAUUSD")
+        self._symbol_btns: dict = {}
+
+        pill_frame = tk.Frame(top, bg=_t("BG"))
+        _tag(pill_frame, "bg")
+        pill_frame.pack(side="left", padx=(4, 0))
+
+        _SYMBOL_ORDER = ["XAUUSD", "BTCUSD", "EURUSD", "USDJPY", "GBPUSD"]
+
+        def _make_pill(sym: str):
+            is_primary = (sym == "XAUUSD")
+            btn = tk.Button(
+                pill_frame, text=sym,
+                bg=_t("ACCENT") if is_primary else _t("BG3"),
+                fg=_t("BG")     if is_primary else _t("TEXT2"),
+                font=("Courier New", 7, "bold"),
+                relief="flat", padx=6, pady=2,
+                cursor="hand2", bd=0,
+                command=lambda s=sym: self._switch_symbol(s),
+            )
+            _tag(btn, "symbol_pill_active" if is_primary else "symbol_pill")
+            btn.pack(side="left", padx=2, pady=8)
+            self._symbol_btns[sym] = btn
+
+        for sym in _SYMBOL_ORDER:
+            _make_pill(sym)
+
+        # Subtitle reflects active symbol
+        self._subtitle_var = tk.StringVar(value="XAUUSD  ·  ICT / SMC  ·  LIQUIDITY ENGINE")
+        sub_lbl = tk.Label(top, textvariable=self._subtitle_var,
                            bg=_t("BG"), fg=_t("MUTED"), font=FONT_LABEL)
         _tag(sub_lbl, "bg", "muted")
-        sub_lbl.pack(side="left")
+        sub_lbl.pack(side="left", padx=(8, 0))
 
         # Session badge
         self._session_var = tk.StringVar(value="")
@@ -736,16 +766,24 @@ class QuanterApp(tk.Tk):
     def _switch_theme(self):
         """Apply new theme palette in-place — no widget rebuild needed."""
         apply_theme(self._theme_name.get())
-        # Recolour all tagged widgets
         _recolour_tree(self)
-        # Manually trigger canvas-specific redraws
         self._feed.recolour()
         self._equity_chart.recolour()
-        # Recolour theme radio buttons (their selectcolor needs updating)
         for rb in self._theme_radios:
             try:
                 rb.configure(bg=_t("BG"), fg=_t("TEXT2"), selectcolor=_t("BG3"),
                              activebackground=_t("BG"), activeforeground=_t("ACCENT"))
+            except tk.TclError:
+                pass
+        # Re-apply pill colours so active/inactive contrast survives theme change
+        active_sym = self._symbol_var.get()
+        for s, btn in self._symbol_btns.items():
+            active = (s == active_sym)
+            try:
+                btn.config(
+                    bg=_t("ACCENT") if active else _t("BG3"),
+                    fg=_t("BG")     if active else _t("TEXT2"),
+                )
             except tk.TclError:
                 pass
 
@@ -1352,6 +1390,18 @@ class QuanterApp(tk.Tk):
         self._session_lbl.config(fg=_t(col_key))
         self.after(10_000, self._tick_session)  # update every 10s (sessions don't change rapidly)
 
+    def _switch_symbol(self, sym: str):
+        """Update the active symbol — repaint pills and subtitle."""
+        self._symbol_var.set(sym)
+        for s, btn in self._symbol_btns.items():
+            active = (s == sym)
+            btn.config(
+                bg=_t("ACCENT") if active else _t("BG3"),
+                fg=_t("BG")     if active else _t("TEXT2"),
+            )
+        self._subtitle_var.set(f"{sym}  ·  ICT / SMC  ·  LIQUIDITY ENGINE")
+        self.title(f"QUANTER  //  {sym} ICT·SMC")
+
     def _on_mode_change(self):
         mode = self._mode.get()
         self._v_mode.set(mode.upper())
@@ -1416,6 +1466,7 @@ class QuanterApp(tk.Tk):
     def _get_config(self):
         from core.config import Config
         cfg = Config()
+        cfg.SYMBOL             = self._symbol_var.get()
         cfg.MODE               = self._mode.get()
         cfg.RISK_PERCENT       = float(self._risk_var.get())
         cfg.TRAIL_DISTANCE_PTS = self._get_trail_gap()

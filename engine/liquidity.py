@@ -61,7 +61,7 @@ class LiquidityDetector:
 
         swing_highs = self._count_internal_swings(asian_df, "high")
         swing_lows  = self._count_internal_swings(asian_df, "low")
-        range_pts   = (ah - al) * 10  # XAUUSD: 1 point = 0.1 price unit
+        range_pts   = (ah - al) * self.config.symbol_param("POINT_MULTIPLIER")
 
         if swing_highs < 2 or swing_lows < 2:
             self.log.warning(

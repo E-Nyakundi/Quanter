@@ -31,18 +31,13 @@ import MetaTrader5 as mt5
 from core.config  import Config
 from core.models  import TradeSignal
 
-POINT = 0.01   # XAUUSD: 1 point = 0.01 price units
-
-
 class TradeExecutor:
     """
     Sends market orders to MT5 and manages the trailing stop monitor.
+    Exit distances (TP ceiling, trail gap, trail activation) are read from
+    SYMBOL_PARAMS via config.symbol_param() so they scale correctly for each
+    instrument rather than being hardcoded for XAUUSD.
     """
-
-    # Fixed exit distances in points (can be overridden via Config in future)
-    TP_HARD_PTS   = 2500   # 250 pips — hard TP sent to broker
-    TRAIL_GAP_PTS =  500   # 50 pips  — trailing distance
-    TRAIL_ACT_PTS =  100   # 10 pips  — profit needed before trail activates
 
     def __init__(self, config: Config):
         self.config      = config
@@ -72,13 +67,17 @@ class TradeExecutor:
             self.log.warning("Existing position — skipping (one trade per cycle).")
             return False
 
-        symbol_info = mt5.symbol_info(signal.entry and self.config.SYMBOL)
-        point       = symbol_info.point if symbol_info else POINT
+        symbol_info = mt5.symbol_info(self.config.SYMBOL)
+        point       = symbol_info.point if symbol_info else self.config.symbol_param("POINT")
 
-        tp_dist     = self.TP_HARD_PTS * point        # 2500 * 0.01 = 25.0
-        sign        = 1 if signal.signal == "BUY" else -1
-        hard_tp     = round(signal.entry + sign * tp_dist,
-                            symbol_info.digits if symbol_info else 2)
+        tp_hard_pts   = self.config.symbol_param("TP_HARD_PTS")
+        tp_dist       = tp_hard_pts * point
+        trail_gap_pts = self.config.symbol_param("TRAIL_GAP_PTS")
+        trail_act_pts = self.config.symbol_param("TRAIL_ACT_PTS")
+
+        sign    = 1 if signal.signal == "BUY" else -1
+        hard_tp = round(signal.entry + sign * tp_dist,
+                        symbol_info.digits if symbol_info else 2)
 
         order_type = (
             mt5.ORDER_TYPE_BUY if signal.signal == "BUY" else mt5.ORDER_TYPE_SELL
@@ -108,9 +107,9 @@ class TradeExecutor:
 
         self.log.info(
             f"✅ Order PLACED | {signal.signal} {signal.lot_size} lots "
-            f"@ {signal.entry:.3f} | SL={signal.stop_loss:.3f} | "
-            f"HardTP={hard_tp:.3f} (+{self.TP_HARD_PTS}pt) | "
-            f"Trail: gap={self.TRAIL_GAP_PTS}pt act={self.TRAIL_ACT_PTS}pt"
+            f"@ {signal.entry:.5f} | SL={signal.stop_loss:.5f} | "
+            f"HardTP={hard_tp:.5f} (+{tp_hard_pts}pt) | "
+            f"Trail: gap={trail_gap_pts}pt act={trail_act_pts}pt"
         )
         self._ensure_trail_running()
         return True
@@ -138,8 +137,8 @@ class TradeExecutor:
         )
         self._trail_thread.start()
         self.log.info(
-            f"Trail monitor started | gap={self.TRAIL_GAP_PTS}pt "
-            f"act={self.TRAIL_ACT_PTS}pt poll={self.config.TRAIL_POLL_SECONDS}s"
+            f"Trail monitor started | gap={self.config.symbol_param('TRAIL_GAP_PTS')}pt "
+            f"act={self.config.symbol_param('TRAIL_ACT_PTS')}pt poll={self.config.TRAIL_POLL_SECONDS}s"
         )
 
     def _trail_loop(self) -> None:
@@ -165,8 +164,8 @@ class TradeExecutor:
             return
         point = symbol_info.point
 
-        trail_gap   = self.TRAIL_GAP_PTS * point    # 500 * 0.01 = 5.0
-        activate    = self.TRAIL_ACT_PTS  * point   # 100 * 0.01 = 1.0
+        trail_gap   = self.config.symbol_param("TRAIL_GAP_PTS") * point
+        activate    = self.config.symbol_param("TRAIL_ACT_PTS") * point
 
         tick = mt5.symbol_info_tick(self.config.SYMBOL)
         if tick is None:

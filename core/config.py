@@ -1,7 +1,7 @@
 """
 core/config.py
 ==============
-Central configuration for the XAUUSD ICT/SMC trading system.
+Central configuration for the ICT/SMC trading system.
 All tuneable parameters live here — no magic numbers anywhere else.
 
 Three operating modes:
@@ -15,19 +15,114 @@ Three operating modes:
                        • Max alltime drawdown < 10% of starting balance
                      Both limits are enforced per-cycle; the system returns
                      NO TRADE immediately if either limit would be breached.
+
+Supported symbols (selectable from GUI or set directly):
+  XAUUSD  — Gold vs USD  (primary / default)
+  BTCUSD  — Bitcoin vs USD
+  EURUSD  — Euro vs USD
+  USDJPY  — USD vs Japanese Yen
+  GBPUSD  — GBP vs USD  (note: broker name is GBPUSD, not USDGBP)
+
+Each symbol carries its own calibrated parameter set in SYMBOL_PARAMS.
+Access per-symbol values via  config.symbol_param("KEY").
 """
 
 import MetaTrader5 as mt5
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  Per-instrument calibrations
+#  Every value that is instrument-specific lives here, nowhere else.
+#
+#  Keys explained:
+#    POINT            — smallest price move (used for SL/TP distance maths)
+#    POINT_MULTIPLIER — multiplier to convert raw (high-low) into "points"
+#                       XAUUSD: price in $, 1 pt = 0.10  → multiply by 10
+#                       EURUSD: price in pips, 1 pip = 0.0001 → multiply by 10000
+#                       USDJPY: 1 pip = 0.01  → multiply by 100
+#                       BTCUSD: 1 pt = 1.0  → multiply by 1
+#                       GBPUSD: same as EURUSD → multiply by 10000
+#    MIN_RANGE_POINTS — minimum Asian range size in the instrument's "points"
+#    FVG_MIN_GAP      — minimum Fair Value Gap in price units
+#    TP_HARD_PTS      — hard ceiling TP sent to broker (in "points")
+#    TRAIL_GAP_PTS    — trailing stop distance (in "points")
+#    TRAIL_ACT_PTS    — trailing stop activation threshold (in "points")
+#    DESCRIPTION      — human-readable label shown in GUI
+# ─────────────────────────────────────────────────────────────────────────────
+
+SYMBOL_PARAMS = {
+    "XAUUSD": {
+        "POINT":            0.01,
+        "POINT_MULTIPLIER": 10,       # (high - low) * 10  = points
+        "MIN_RANGE_POINTS": 50,       # 50 pts  ≈  $5 move
+        "FVG_MIN_GAP":      5.0,      # $0.50 gap
+        "TP_HARD_PTS":      2500,     # $25 ceiling TP
+        "TRAIL_GAP_PTS":    500,      # $5  trail distance
+        "TRAIL_ACT_PTS":    100,      # $1  trail activation
+        "DESCRIPTION":      "Gold / USD  (primary)",
+    },
+    "BTCUSD": {
+        "POINT":            1.0,
+        "POINT_MULTIPLIER": 1,        # price already in whole dollars
+        "MIN_RANGE_POINTS": 200,      # $200 minimum Asian range
+        "FVG_MIN_GAP":      50.0,     # $50 gap
+        "TP_HARD_PTS":      5000,     # $5000 ceiling TP
+        "TRAIL_GAP_PTS":    1000,     # $1000 trail distance
+        "TRAIL_ACT_PTS":    200,      # $200 trail activation
+        "DESCRIPTION":      "Bitcoin / USD",
+    },
+    "EURUSD": {
+        "POINT":            0.00001,
+        "POINT_MULTIPLIER": 10000,    # (high - low) * 10000 = pips
+        "MIN_RANGE_POINTS": 15,       # 15 pips minimum Asian range
+        "FVG_MIN_GAP":      0.0003,   # 3 pip gap
+        "TP_HARD_PTS":      250,      # 250 pips ceiling TP
+        "TRAIL_GAP_PTS":    50,       # 50 pips trail distance
+        "TRAIL_ACT_PTS":    10,       # 10 pips trail activation
+        "DESCRIPTION":      "Euro / USD",
+    },
+    "USDJPY": {
+        "POINT":            0.001,
+        "POINT_MULTIPLIER": 100,      # (high - low) * 100 = pips
+        "MIN_RANGE_POINTS": 15,       # 15 pips minimum Asian range
+        "FVG_MIN_GAP":      0.03,     # 3 pip gap
+        "TP_HARD_PTS":      250,      # 250 pips ceiling TP
+        "TRAIL_GAP_PTS":    50,       # 50 pips trail distance
+        "TRAIL_ACT_PTS":    10,       # 10 pips trail activation
+        "DESCRIPTION":      "USD / Japanese Yen",
+    },
+    "GBPUSD": {
+        "POINT":            0.00001,
+        "POINT_MULTIPLIER": 10000,    # same structure as EURUSD
+        "MIN_RANGE_POINTS": 20,       # 20 pips (GBP/USD is slightly wider)
+        "FVG_MIN_GAP":      0.0004,   # 4 pip gap
+        "TP_HARD_PTS":      300,      # 300 pips ceiling TP
+        "TRAIL_GAP_PTS":    60,       # 60 pips trail distance
+        "TRAIL_ACT_PTS":    12,       # 12 pips trail activation
+        "DESCRIPTION":      "GBP / USD",
+    },
+}
+
+# Canonical display names shown in the GUI pill buttons
+SYMBOL_DISPLAY = {
+    "XAUUSD": "XAUUSD",
+    "BTCUSD": "BTCUSD",
+    "EURUSD": "EURUSD",
+    "USDJPY": "USDJPY",
+    "GBPUSD": "GBPUSD",   # GUI shows GBPUSD; some brokers suffix with 'm' — adjust SYMBOL if needed
+}
+
+# Order matches the GUI pill row (XAUUSD always first/leftmost)
+SYMBOL_ORDER = ["XAUUSD", "BTCUSD", "EURUSD", "USDJPY", "GBPUSD"]
+
+
 class Config:
     # ── Instrument ────────────────────────────────────────────────────────────
+    # XAUUSD is the default; the GUI writes to this attribute before each run.
     SYMBOL              = "XAUUSD"
     MAGIC               = 202401
 
     # ── Operating mode ────────────────────────────────────────────────────────
-    # Set to "scalp" or "funded" to activate the respective pipeline.
-    # The GUI writes to this attribute before starting a live/backtest run.
     MODE                = "swing"   # "swing" | "scalp" | "funded"
 
     # ── Timeframes (swing) ────────────────────────────────────────────────────
@@ -94,57 +189,50 @@ class Config:
     MIN_RISK_PERCENT    = 0.5
 
     # ── Funded account drawdown limits ────────────────────────────────────────
-    # These are enforced by the system orchestrator in funded mode.
-    # All values are percentages of the account starting balance.
-    FUNDED_MAX_DAILY_DD_PCT    = 4.5   # halt trading if daily DD >= this %
-    FUNDED_MAX_ALLTIME_DD_PCT  = 9.5   # halt trading if alltime DD >= this %
-    # Conservative risk per trade for funded mode (keeps R-chain well inside limits)
-    FUNDED_RISK_PERCENT        = 0.5   # 0.5% per trade → ~10 losses to hit 5% daily
+    FUNDED_MAX_DAILY_DD_PCT    = 4.5
+    FUNDED_MAX_ALLTIME_DD_PCT  = 9.5
+    FUNDED_RISK_PERCENT        = 0.5
 
     # ── Trailing stop ─────────────────────────────────────────────────────────
     TRAIL_DISTANCE_PTS  = 1000
     TRAIL_ACTIVATE_PTS  = 100
     TRAIL_POLL_SECONDS  = 5
 
-    # ── Scalp hard lot cap (effectively removed — risk % governs sizing) ──────
+    # ── Scalp hard lot cap ────────────────────────────────────────────────────
     SCALP_MAX_LOTS      = 100.0
 
     # ── Structure thresholds (swing) ─────────────────────────────────────────
+    # NOTE: MIN_RANGE_POINTS and FVG_MIN_GAP are NOT here — they come from
+    # SYMBOL_PARAMS so each instrument uses calibrated values.
     _SWING_STRUCT = dict(
         SWING_LOOKBACK         = 5,
-        MIN_RANGE_POINTS       = 50,
         SWEEP_WICK_RATIO       = 0.4,
         DISPLACEMENT_BODY_RATIO= 0.6,
         DISPLACEMENT_BARS      = 3,
         DEEP_RETRACE_RATIO     = 0.618,
         OB_LOOKBACK            = 10,
-        FVG_MIN_GAP            = 5.0,
         LTF_CONFIRM_BARS       = 10,
     )
 
     # ── Structure thresholds (scalp) ─────────────────────────────────────────
     _SCALP_STRUCT = dict(
         SWING_LOOKBACK         = 3,
-        MIN_RANGE_POINTS       = 5,
         SWEEP_WICK_RATIO       = 0.35,
         DISPLACEMENT_BODY_RATIO= 0.50,
         DISPLACEMENT_BARS      = 5,
         DEEP_RETRACE_RATIO     = 0.70,
         OB_LOOKBACK            = 40,
-        FVG_MIN_GAP            = 0.5,
         LTF_CONFIRM_BARS       = 5,
     )
 
     # ── Structure thresholds (funded) — same as scalp ────────────────────────
     _FUNDED_STRUCT = dict(
         SWING_LOOKBACK         = 3,
-        MIN_RANGE_POINTS       = 5,
         SWEEP_WICK_RATIO       = 0.35,
         DISPLACEMENT_BODY_RATIO= 0.50,
         DISPLACEMENT_BARS      = 5,
         DEEP_RETRACE_RATIO     = 0.70,
         OB_LOOKBACK            = 40,
-        FVG_MIN_GAP            = 0.5,
         LTF_CONFIRM_BARS       = 5,
     )
 
@@ -161,14 +249,36 @@ class Config:
     SLIPPAGE            = 10
     _SWING_INTERVAL     = 60
     _SCALP_INTERVAL     = 15
-    _FUNDED_INTERVAL    = 15   # same cadence as scalp
+    _FUNDED_INTERVAL    = 15
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Dynamic attribute resolution — returns funded / scalp / swing value
+    #  Symbol-aware parameter helper
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def symbol_param(self, key: str):
+        """
+        Return a per-instrument calibrated value for the active SYMBOL.
+        Falls back to XAUUSD values if the symbol is not in SYMBOL_PARAMS.
+
+        Usage:
+            point     = config.symbol_param("POINT")
+            fvg_gap   = config.symbol_param("FVG_MIN_GAP")
+            range_min = config.symbol_param("MIN_RANGE_POINTS")
+        """
+        params = SYMBOL_PARAMS.get(self.SYMBOL, SYMBOL_PARAMS["XAUUSD"])
+        return params[key]
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Dynamic attribute resolution — returns funded / scalp / swing value.
+    # MIN_RANGE_POINTS and FVG_MIN_GAP are routed through symbol_param().
     # ─────────────────────────────────────────────────────────────────────────
 
     def __getattr__(self, name: str):
-        mode  = object.__getattribute__(self, "MODE")
+        # Instrument-specific params — always come from SYMBOL_PARAMS
+        if name in ("MIN_RANGE_POINTS", "FVG_MIN_GAP"):
+            return self.symbol_param(name)
+
+        mode   = object.__getattribute__(self, "MODE")
         funded = (mode == "funded")
         scalp  = (mode == "scalp")
 
