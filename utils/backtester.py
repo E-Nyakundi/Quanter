@@ -45,6 +45,7 @@ import pandas as pd
 from core.config         import Config
 from core.session_filter import SessionFilter
 from core.pepperstone    import get_env, spread_in_price, commission_per_lot, latency_seconds
+from core.telemetry      import flush_telemetry
 from system              import ICTSMCSystem
 
 BACKTEST_STEP_BARS = 5   # M5 bars between simulation steps
@@ -411,11 +412,12 @@ class Backtester:
                         "entry":         None, "stop_loss": None,
                         "tp1":           None, "tp2":       None, "tp3": None,
                         "lot_size":      None, "trail_exit": None, "trail_pnl_pts": None,
+                        "kill_gate":     "G1·SESSION",
                     })
                     continue
 
             try:
-                signal = system.run_cycle(cycle_time=bar_dt)
+                signal, telem = system.run_cycle(cycle_time=bar_dt)
                 result_row = {
                     "time":          bar_time,
                     "signal":        signal.signal,
@@ -428,12 +430,14 @@ class Backtester:
                     "lot_size":      signal.lot_size,
                     "trail_exit":    None,
                     "trail_pnl_pts": None,
+                    "kill_gate":     telem.kill_label,
                 }
 
                 if signal.signal in ("BUY", "SELL") and signal.entry and signal.stop_loss:
                     trail_exit, trail_pts = self._simulate_trail(sim_bars, i, signal)
                     result_row["trail_exit"]    = trail_exit
                     result_row["trail_pnl_pts"] = trail_pts
+                    telem.attach_outcome(trail_exit, trail_pts)
 
                 results.append(result_row)
             except Exception as exc:
@@ -573,7 +577,13 @@ class Backtester:
         else:
             adj_entry = raw_entry - half_spread
 
-        hard_sl = signal.stop_loss
+        # ── Hard SL = trail gap distance from entry (GUI trailing stop IS the SL) ──
+        # The initial stop loss placed at the broker equals exactly the trailing
+        # stop distance, so trail gap and initial SL are always in sync.
+        if direction == "bullish":
+            hard_sl = adj_entry - trail_gap
+        else:
+            hard_sl = adj_entry + trail_gap
         forward = sim_bars.iloc[effective_start:].reset_index(drop=True)
         if forward.empty:
             return None, None

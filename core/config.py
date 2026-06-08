@@ -207,11 +207,11 @@ class Config:
 
     # ── Trailing stop ─────────────────────────────────────────────────────────
     TRAIL_DISTANCE_PTS  = 1000
-    TRAIL_ACTIVATE_PTS  = 100
+    TRAIL_ACTIVATE_PTS  = 10
     TRAIL_POLL_SECONDS  = 5
 
     # ── Scalp hard lot cap ────────────────────────────────────────────────────
-    SCALP_MAX_LOTS      = 100.0
+    SCALP_MAX_LOTS      = 10.0
 
     # ── Structure thresholds (swing) ─────────────────────────────────────────
     # NOTE: MIN_RANGE_POINTS and FVG_MIN_GAP are NOT here — they come from

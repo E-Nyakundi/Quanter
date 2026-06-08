@@ -25,7 +25,7 @@ from datetime import datetime
 from utils.backtester import Backtester
 import json
 def main() -> None:
-    setup_logging(log_to_file=False)
+    setup_logging(log_to_file=True)
 
     config = Config()
 

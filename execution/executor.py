@@ -56,8 +56,22 @@ class TradeExecutor:
     def send_order(self, signal: TradeSignal) -> bool:
         """
         Place a market order.
-        TP sent to broker = entry ± 2500 pts (safety ceiling).
-        Trailing stop (500 pt gap, activates at +100 pt) managed client-side.
+
+        Broker SL strategy
+        ------------------
+        The engine computes a tight structural SL (5–15 pts).  Most brokers
+        enforce a minimum stop distance (Pepperstone XAUUSD ~30–100 pts).
+        Sending the structural SL directly causes "Invalid stops".
+
+        Solution: the initial broker SL is placed at the TRAIL GAP distance
+        from the current price (same distance the trailing stop will use once
+        it takes over).  This is always ≥ the broker minimum.  If the broker's
+        freeze level is even wider, we extend further to satisfy it.
+
+        The structural SL from the signal is stored as metadata (logged) but
+        is NOT sent to the broker — the trailing stop is the real exit mechanism.
+
+        TP sent to broker = entry ± TP_HARD_PTS (safety ceiling).
         """
         if signal.signal not in ("BUY", "SELL"):
             self.log.warning(f"Cannot send order — signal is '{signal.signal}'")
@@ -68,16 +82,37 @@ class TradeExecutor:
             return False
 
         symbol_info = mt5.symbol_info(self.config.SYMBOL)
-        point       = symbol_info.point if symbol_info else self.config.symbol_param("POINT")
+        if symbol_info is None:
+            self.log.error("Cannot fetch symbol_info — order aborted.")
+            return False
+        point = symbol_info.point
 
         tp_hard_pts   = self.config.symbol_param("TP_HARD_PTS")
-        tp_dist       = tp_hard_pts * point
         trail_gap_pts = self.config.symbol_param("TRAIL_GAP_PTS")
         trail_act_pts = self.config.symbol_param("TRAIL_ACT_PTS")
 
-        sign    = 1 if signal.signal == "BUY" else -1
-        hard_tp = round(signal.entry + sign * tp_dist,
-                        symbol_info.digits if symbol_info else 2)
+        # ── Current price ─────────────────────────────────────────────────────
+        tick = mt5.symbol_info_tick(self.config.SYMBOL)
+        if tick is None:
+            self.log.error("Cannot fetch tick — order aborted.")
+            return False
+        exec_price = tick.ask if signal.signal == "BUY" else tick.bid
+        sign       = 1 if signal.signal == "BUY" else -1
+
+        # ── Hard TP (broker ceiling) ───────────────────────────────────────────
+        tp_dist = tp_hard_pts * point
+        hard_tp = round(exec_price + sign * tp_dist, symbol_info.digits)
+
+        # ── Broker SL = trail gap distance from exec price ─────────────────────
+        # Use the GUI-configured trail gap so the initial SL always satisfies the
+        # broker's minimum stop distance requirement.
+        # Also check the broker's own stop_level and expand if needed.
+        min_broker_pts = max(
+            trail_gap_pts,                      # user trail gap (e.g. 500 pts)
+            int(symbol_info.trade_stops_level), # broker hard minimum (pts)
+        )
+        broker_sl_dist = min_broker_pts * point
+        broker_sl      = round(exec_price - sign * broker_sl_dist, symbol_info.digits)
 
         order_type = (
             mt5.ORDER_TYPE_BUY if signal.signal == "BUY" else mt5.ORDER_TYPE_SELL
@@ -88,8 +123,8 @@ class TradeExecutor:
             "symbol":       self.config.SYMBOL,
             "volume":       signal.lot_size,
             "type":         order_type,
-            "price":        signal.entry,
-            "sl":           signal.stop_loss,
+            "price":        exec_price,
+            "sl":           broker_sl,
             "tp":           hard_tp,
             "deviation":    self.config.SLIPPAGE,
             "magic":        self.config.MAGIC,
@@ -103,12 +138,21 @@ class TradeExecutor:
         if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
             err = result.comment if result else "None"
             self.log.error(f"Order FAILED: {err}")
+            # Log the full request for debugging
+            self.log.error(
+                f"  Request: {signal.signal} {signal.lot_size}L "
+                f"@ {exec_price:.3f} SL={broker_sl:.3f} TP={hard_tp:.3f} "
+                f"stop_level={symbol_info.trade_stops_level}pt "
+                f"trail_gap={trail_gap_pts}pt"
+            )
             return False
 
         self.log.info(
             f"✅ Order PLACED | {signal.signal} {signal.lot_size} lots "
-            f"@ {signal.entry:.5f} | SL={signal.stop_loss:.5f} | "
-            f"HardTP={hard_tp:.5f} (+{tp_hard_pts}pt) | "
+            f"@ {exec_price:.3f} | "
+            f"BrokerSL={broker_sl:.3f} ({min_broker_pts}pt from price) | "
+            f"StructuralSL={signal.stop_loss:.3f} (engine ref, not sent) | "
+            f"HardTP={hard_tp:.3f} (+{tp_hard_pts}pt) | "
             f"Trail: gap={trail_gap_pts}pt act={trail_act_pts}pt"
         )
         self._ensure_trail_running()
@@ -166,7 +210,6 @@ class TradeExecutor:
 
         trail_gap   = self.config.symbol_param("TRAIL_GAP_PTS") * point
         activate    = self.config.symbol_param("TRAIL_ACT_PTS") * point
-
         tick = mt5.symbol_info_tick(self.config.SYMBOL)
         if tick is None:
             return

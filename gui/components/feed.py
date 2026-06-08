@@ -8,6 +8,15 @@ Constants
 COL_WIDTHS  — pixel widths for each column
 COL_HEADS   — column header labels
 ROW_H       — row height in pixels
+
+Changes (telemetry edition)
+---------------------------
+  • New "GATE" column (last) — shows the kill-gate label (e.g. "G3·ASIAN") for
+    NO TRADE rows, coloured amber (YELLOW).  BUY/SELL rows show "—".
+  • Row background for NO TRADE rows is now BG (dark) as before, but NO TRADE
+    rows with a gate label get a faint amber left-edge tick (2px rectangle).
+  • The "SIG" cell for NO TRADE rows shows "NT" in MUTED; for BUY/SELL it shows
+    the full signal in GREEN/RED as before.
 """
 
 from __future__ import annotations
@@ -17,8 +26,11 @@ from typing import List
 
 from gui.theme import _t, _tag, FONT_LABEL, FONT_SMALL, FONT_TINY
 
-COL_WIDTHS = [130, 55, 80, 80, 80, 80, 80, 55, 110]
-COL_HEADS  = ["TIME", "SIG", "ENTRY", "SL", "TP1", "TP2", "TP3", "LOTS", "TRAIL EXIT"]
+# ── Column layout ─────────────────────────────────────────────────────────────
+#  TIME  SIG  ENTRY  SL  TP1  TP2  TP3  LOTS  TRAIL EXIT  GATE
+COL_WIDTHS = [130, 40, 80, 80, 80, 80, 80, 50, 110, 90]
+COL_HEADS  = ["TIME", "SIG", "ENTRY", "SL", "TP1", "TP2", "TP3", "LOTS",
+              "TRAIL EXIT", "GATE"]
 ROW_H      = 22
 
 
@@ -113,16 +125,35 @@ class VirtualFeed(tk.Frame):
         for idx in range(first, last + 1):
             r      = self._rows[idx]
             y0     = idx * ROW_H - top_px
+            sig    = r.get("signal", "")
+            is_trade = sig in ("BUY", "SELL")
+
             row_bg = _t("BG2") if idx % 2 == 0 else _t("BG")
             c.create_rectangle(0, y0, W, y0 + ROW_H, fill=row_bg, outline="")
 
-            sig     = r.get("signal", "")
-            sig_col = _t("GREEN") if sig == "BUY" else (_t("RED") if sig == "SELL" else _t("MUTED"))
+            # ── Kill gate tick (2px left edge for NO TRADE with a gate) ───────
+            kill_label = r.get("kill_gate", "") or ""
+            if not is_trade and kill_label and kill_label != "G1·SESSION":
+                c.create_rectangle(0, y0, 2, y0 + ROW_H,
+                                   fill=_t("YELLOW"), outline="")
 
+            # ── Signal cell colour ────────────────────────────────────────────
+            if sig == "BUY":
+                sig_col  = _t("GREEN")
+                sig_text = "BUY"
+            elif sig == "SELL":
+                sig_col  = _t("RED")
+                sig_text = "SELL"
+            else:
+                sig_col  = _t("MUTED")
+                sig_text = "NT"
+
+            # ── Time ─────────────────────────────────────────────────────────
             t = r.get("time", "")
             if hasattr(t, "strftime"):
                 t = t.strftime("%m-%d %H:%M")
 
+            # ── Trail exit cell ───────────────────────────────────────────────
             tp_pts = r.get("trail_pnl_pts")
             te     = r.get("trail_exit")
             if te and tp_pts is not None:
@@ -135,20 +166,32 @@ class VirtualFeed(tk.Frame):
                 v = r.get(key)
                 return f"{v:.{dec}f}" if v is not None else "—"
 
+            # ── Gate kill cell ────────────────────────────────────────────────
+            if is_trade:
+                gate_text = "—"
+                gate_col  = _t("MUTED")
+            elif kill_label:
+                gate_text = kill_label
+                gate_col  = _t("YELLOW")
+            else:
+                gate_text = "NO TRADE"
+                gate_col  = _t("MUTED")
+
             cells = [
-                (str(t),            _t("TEXT2")),
-                (sig,               sig_col),
-                (fmt("entry"),      _t("TEXT")),
-                (fmt("stop_loss"),  _t("RED") if sig else _t("TEXT2")),
-                (fmt("tp1"),        _t("GREEN") if sig else _t("TEXT2")),
-                (fmt("tp2"),        _t("GREEN") if sig else _t("TEXT2")),
-                (fmt("tp3"),        _t("GREEN") if sig else _t("TEXT2")),
-                (fmt("lot_size", 2), _t("ACCENT")),
-                (trail_str,         trail_col),
+                (str(t),             _t("TEXT2")),
+                (sig_text,           sig_col),
+                (fmt("entry"),       _t("TEXT")),
+                (fmt("stop_loss"),   _t("RED")   if is_trade else _t("MUTED")),
+                (fmt("tp1"),         _t("GREEN") if is_trade else _t("MUTED")),
+                (fmt("tp2"),         _t("GREEN") if is_trade else _t("MUTED")),
+                (fmt("tp3"),         _t("GREEN") if is_trade else _t("MUTED")),
+                (fmt("lot_size", 2), _t("ACCENT") if is_trade else _t("MUTED")),
+                (trail_str,          trail_col),
+                (gate_text,          gate_col),
             ]
 
             x = 4
             for (text, col), w in zip(cells, COL_WIDTHS):
-                c.create_text(x + 4, y0 + ROW_H // 2, text=text[:16],
+                c.create_text(x + 4, y0 + ROW_H // 2, text=text[:18],
                               anchor="w", fill=col, font=FONT_SMALL)
                 x += w

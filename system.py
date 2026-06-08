@@ -19,17 +19,26 @@ MODE ROUTING
 Each mode:
   1. Fetches multi-timeframe data from MT5 (timeframes differ by mode)
   2. Runs the appropriate pipeline
-  3. Returns a TradeSignal
+  3. Returns a (TradeSignal, CycleTelemetry) tuple
   4. Optionally executes via TradeExecutor
 
 A single failed gate returns NO TRADE immediately.
 No state is carried between cycles except MT5 open-position status.
+
+TELEMETRY
+---------
+Every cycle produces a CycleTelemetry object that records which gate passed or
+killed the cycle.  The caller (QuanterApp / Backtester) receives it alongside
+the TradeSignal and is responsible for:
+  - Calling flush_telemetry(telem) to persist the JSONL log line
+  - Forwarding the telem to SessionStore.record_cycle()
+  - Passing telem.kill_label into the feed row dict ("kill_gate" key)
 """
 
 import logging
 import time
 from datetime import datetime, timezone, timedelta
-from typing import List
+from typing import List, Tuple
 
 NAIROBI_TZ = timezone(timedelta(hours=3))
 
@@ -37,6 +46,11 @@ from core.config   import Config
 from core.models   import TradeSignal
 from core.logging_setup import setup_logging
 from core.session_filter import SessionFilter
+from core.telemetry import (
+    CycleTelemetry, flush_telemetry,
+    GATE_SESSION, GATE_HTF, GATE_ASIAN, GATE_SWEEP, GATE_SWEEP_BIAS,
+    GATE_DISP, GATE_OB, GATE_ENTRY, GATE_RISK, GATE_DATA,
+)
 
 from engine.market_structure  import MarketStructureEngine
 from engine.liquidity         import LiquidityDetector
@@ -81,13 +95,28 @@ class ICTSMCSystem:
 
     # ── Main cycle ────────────────────────────────────────────────────────────
 
-    def run_cycle(self, cycle_time: datetime = None) -> TradeSignal:
-        """Execute one full analysis cycle and return a TradeSignal."""
-        # Use provided time (backtest) or wall-clock (live)
-        now = cycle_time or datetime.now(NAIROBI_TZ)
+    def run_cycle(
+        self, cycle_time: datetime = None
+    ) -> Tuple[TradeSignal, CycleTelemetry]:
+        """
+        Execute one full analysis cycle.
 
-        sep  = "=" * 70
+        Returns:
+            (TradeSignal, CycleTelemetry)
+
+        The caller is responsible for calling flush_telemetry(telem) and
+        forwarding the telemetry to SessionStore / the GUI queue.
+        """
+        now  = cycle_time or datetime.now(NAIROBI_TZ)
         mode = self.config.MODE.upper()
+
+        telem = CycleTelemetry(
+            ts     = now,
+            symbol = self.config.SYMBOL,
+            mode   = self.config.MODE,
+        )
+
+        sep = "=" * 70
         self.log.info(sep)
         self.log.info(
             f"NEW SCAN CYCLE [{mode}] — "
@@ -95,12 +124,18 @@ class ICTSMCSystem:
         )
         self.log.info(sep)
 
-        # ── Session gate (weekend + overnight) ───────────────────────────────
+        # ── Gate 1: Session filter ────────────────────────────────────────────
         if getattr(self.config, "SESSION_FILTER_ENABLED", True):
             if not self.session_filter.is_tradeable(now):
                 reason = self.session_filter.reason(now)
                 self.log.info(reason)
-                return TradeSignal("NO TRADE", reason)
+                telem.gates["session"] = False
+                telem.kill(GATE_SESSION)
+                signal = TradeSignal("NO TRADE", reason)
+                telem.attach_signal(signal)
+                flush_telemetry(telem)
+                return signal, telem
+        telem.gates["session"] = True
 
         # ── Data fetch ────────────────────────────────────────────────────────
         data = self.data_provider.get_all_timeframes()
@@ -108,13 +143,19 @@ class ICTSMCSystem:
             if df is None:
                 reason = f"Data fetch failed for {key} — aborting cycle."
                 self.log.error(reason)
-                return TradeSignal("NO TRADE", reason)
+                telem.kill(GATE_DATA)
+                signal = TradeSignal("NO TRADE", reason)
+                telem.attach_signal(signal)
+                flush_telemetry(telem)
+                return signal, telem
 
         # ── Route by mode ─────────────────────────────────────────────────────
         if self.config.MODE == "scalp":
-            signal = self._run_scalp_pipeline(data)
+            signal = self._run_scalp_pipeline(data, telem)
         else:
-            signal = self._run_swing_pipeline(data)
+            signal = self._run_swing_pipeline(data, telem)
+
+        telem.attach_signal(signal)
 
         # ── Execute (if enabled) ──────────────────────────────────────────────
         if signal.signal in ("BUY", "SELL"):
@@ -122,26 +163,24 @@ class ICTSMCSystem:
             if self.auto_exec:
                 self.trade_executor.send_order(signal)
 
-        return signal
+        flush_telemetry(telem)
+        return signal, telem
 
     # ── Scalp pipeline ────────────────────────────────────────────────────────
 
-    def _run_scalp_pipeline(self, data) -> TradeSignal:
+    def _run_scalp_pipeline(self, data, telem: CycleTelemetry) -> TradeSignal:
         """
-        Delegates entirely to ScalpEngine.
-        Data mapping for scalp mode:
-          M15 → trend classification (HTF for scalp)
-          M5  → micro-range + sweep
-          M1  → displacement, momentum, entry confirmation
+        Delegates entirely to ScalpEngine, then reads back the internal
+        gate outcomes from the signal reason string and populates telem.
         """
-        df_m15 = data["H4"]   # In scalp mode TF_HTF = TIMEFRAME_M15, key is still "H4"
-        df_m5  = data["M15"]  # TF_ASIAN = TIMEFRAME_M5, key "M15"
+        df_m15 = data["H4"]
+        df_m5  = data["M15"]
         df_m1  = data["M1"]
 
         balance     = self.data_provider.get_account_balance()
         symbol_info = self.data_provider.get_symbol_info()
 
-        return self.scalp_engine.run_scalp_cycle(
+        signal = self.scalp_engine.run_scalp_cycle(
             df_m15=df_m15,
             df_m5=df_m5,
             df_m1=df_m1,
@@ -149,72 +188,133 @@ class ICTSMCSystem:
             symbol_info=symbol_info,
         )
 
+        # ScalpEngine embeds gate outcomes in the reason string.
+        # Parse the key indicators from it to populate telem.
+        reason = signal.reason or ""
+
+        # M15 trend (gate 1 in scalp)
+        if "M15 trend" in reason or "micro-trend" in reason.lower():
+            telem.gates["m15_trend"] = "bullish" if "bullish" in reason.lower() else "bearish"
+        if "NO TRADE" in signal.signal:
+            # Map reason keywords to gate IDs
+            if "trend" in reason.lower() or "M15" in reason:
+                from core.telemetry import GATE_SCALP_TREND
+                telem.gates["m15_trend"] = "none"
+                telem.kill(GATE_SCALP_TREND)
+            elif "BOS" in reason:
+                from core.telemetry import GATE_SCALP_BOS
+                telem.gates["m5_bos_valid"] = False
+                telem.kill(GATE_SCALP_BOS)
+            elif "consolidat" in reason.lower():
+                from core.telemetry import GATE_SCALP_CONS
+                telem.gates["cons_valid"] = False
+                telem.kill(GATE_SCALP_CONS)
+            elif "pullback" in reason.lower():
+                from core.telemetry import GATE_SCALP_PULL
+                telem.kill(GATE_SCALP_PULL)
+            elif "breakout" in reason.lower():
+                from core.telemetry import GATE_SCALP_BREAK
+                telem.kill(GATE_SCALP_BREAK)
+            elif "volatil" in reason.lower():
+                telem.kill("G5·VOL")
+            elif "Path A" in reason or "Path B" in reason:
+                pass  # both paths failed — no specific gate
+            else:
+                telem.kill("G?·SCALP")
+
+        return signal
+
     # ── Swing pipeline ────────────────────────────────────────────────────────
 
-    def _run_swing_pipeline(self, data) -> TradeSignal:
-        """Original 7-gate ICT/SMC swing pipeline (unchanged)."""
+    def _run_swing_pipeline(self, data, telem: CycleTelemetry) -> TradeSignal:
+        """Original 7-gate ICT/SMC swing pipeline — now instruments telem."""
         df_h4  = data["H4"]
         df_m15 = data["M15"]
         df_m5  = data["M5"]
         df_m1  = data["M1"]
 
-        # ── 2. HTF regime ─────────────────────────────────────────────────────
+        # ── Gate 2: HTF regime ────────────────────────────────────────────────
         regime, htf_bias = self.ms_engine.classify_regime(df_h4)
+        telem.gates["htf_regime"] = regime
+        telem.gates["htf_bias"]   = htf_bias
+
         if htf_bias == "none":
             reason = f"HTF regime '{regime}' — no directional bias. NO TRADE."
             self.log.info(reason)
+            telem.kill(GATE_HTF)
             return TradeSignal("NO TRADE", reason)
 
-        # ── 3. Asian range ────────────────────────────────────────────────────
+        # ── Gate 3: Asian range ───────────────────────────────────────────────
         asian_range = self.liq_detector.get_asian_range(df_m15)
+        telem.gates["asian_valid"] = asian_range.valid
+        telem.gates["asian_high"]  = asian_range.high if asian_range.valid else None
+        telem.gates["asian_low"]   = asian_range.low  if asian_range.valid else None
+
         if not asian_range.valid:
             reason = "Asian range invalid (insufficient swings or compressed). NO TRADE."
             self.log.info(reason)
+            telem.kill(GATE_ASIAN)
             return TradeSignal("NO TRADE", reason)
 
-        # ── 4. Liquidity pools ────────────────────────────────────────────────
+        # ── Gate 4: Liquidity pools ───────────────────────────────────────────
         liq_pools  = self.liq_detector.find_liquidity_pools(df_m15, asian_range)
         htf_swings: List[float] = [
             s.price
             for s in self.ms_engine.detect_swing_points(df_h4, self.config.SWING_LOOKBACK)
         ]
 
-        # ── 5. Sweep ──────────────────────────────────────────────────────────
+        # ── Gate 5: Sweep ─────────────────────────────────────────────────────
         sweep = self.sweep_detector.detect_sweep(df_m5, asian_range)
+        telem.gates["sweep_valid"] = sweep.valid
+        telem.gates["sweep_dir"]   = sweep.direction
+        telem.gates["sweep_level"] = sweep.swept_level if sweep.valid else None
+
         if not sweep.valid:
             reason = "No valid liquidity sweep detected. NO TRADE."
             self.log.info(reason)
+            telem.kill(GATE_SWEEP)
             return TradeSignal("NO TRADE", reason)
 
-        # ── 6. Sweep vs HTF bias ──────────────────────────────────────────────
+        # ── Gate 6: Sweep vs HTF bias ─────────────────────────────────────────
         if sweep.direction != htf_bias:
             reason = (
                 f"Sweep direction '{sweep.direction}' conflicts with "
                 f"HTF bias '{htf_bias}'. NO TRADE."
             )
             self.log.info(reason)
+            telem.kill(GATE_SWEEP_BIAS)
             return TradeSignal("NO TRADE", reason)
 
-        # ── 7. Displacement ───────────────────────────────────────────────────
+        # ── Gate 7: Displacement ──────────────────────────────────────────────
         displacement = self.disp_detector.detect_displacement(df_m5, sweep)
+        telem.gates["disp_valid"] = displacement.valid
+        telem.gates["disp_dir"]   = displacement.direction
+        telem.gates["has_fvg"]    = displacement.has_fvg
+
         if not displacement.valid:
             reason = "No valid displacement after sweep. NO TRADE."
             self.log.info(reason)
+            telem.kill(GATE_DISP)
             return TradeSignal("NO TRADE", reason)
 
-        # ── 8. Order Block ────────────────────────────────────────────────────
+        # ── Order Block (observation, not a hard gate) ────────────────────────
         order_block = self.entry_engine.find_order_block(df_m5, displacement)
+        telem.gates["ob_valid"] = order_block.valid
 
-        # ── 9. Entry validation ───────────────────────────────────────────────
+        # ── Gate 8: Entry validation ──────────────────────────────────────────
         entry_valid, entry_reason, entry_price = self.entry_engine.validate_entry(
             df_m5, df_m1, displacement, order_block, htf_bias
         )
+        telem.gates["entry_valid"]  = entry_valid
+        telem.gates["entry_reason"] = entry_reason
+
         if not entry_valid:
             reason = f"Entry not valid: {entry_reason}. NO TRADE."
             self.log.info(reason)
+            telem.kill(GATE_ENTRY)
             return TradeSignal("NO TRADE", reason)
 
-        # ── 10. Risk calculation ──────────────────────────────────────────────
+        # ── Gate 9: Risk calculation ──────────────────────────────────────────
         sl               = self.risk_manager.calculate_sl(displacement.direction, displacement)
         tp1, tp2, tp3    = self.risk_manager.calculate_tps(
             displacement.direction, entry_price, sl, liq_pools, htf_swings
@@ -225,7 +325,7 @@ class ICTSMCSystem:
             balance, entry_price, sl, symbol_info
         )
 
-        # ── 11. Build signal ──────────────────────────────────────────────────
+        # ── Build signal ──────────────────────────────────────────────────────
         signal_type  = "BUY" if displacement.direction == "bullish" else "SELL"
         final_reason = (
             f"HTF={regime.upper()} ({htf_bias}) | "
@@ -269,7 +369,7 @@ class ICTSMCSystem:
         finally:
             self.data_provider.disconnect()
 
-    def run_once(self) -> TradeSignal:
+    def run_once(self) -> Tuple[TradeSignal, CycleTelemetry]:
         """
         Single-cycle run.  Caller is responsible for MT5 connect/disconnect.
         Useful for testing or manual trigger.

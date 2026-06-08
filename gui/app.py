@@ -26,9 +26,12 @@ from gui.theme import (
     THEMES, T, _t, _tag, _recolour_tree, apply_theme,
     FONT_LABEL, FONT_SMALL, FONT_TINY, FONT_BIG, FONT_MED,
 )
-from gui.components.feed      import VirtualFeed
-from gui.components.chart     import EquityChart
-from gui.components.positions import PositionManager
+from gui.components.feed        import VirtualFeed
+from gui.components.chart       import EquityChart
+from gui.components.positions   import PositionManager
+from gui.components.performance import PerformancePanel
+from core.session_store         import SessionStore
+from core.telemetry             import flush_telemetry
 
 NAIROBI_TZ = timezone(timedelta(hours=3))
 UTC_TZ     = timezone.utc
@@ -165,12 +168,17 @@ class QuanterApp(tk.Tk):
         self._q           = queue.Queue()
         self._run_thread: Optional[threading.Thread] = None
         self._stop_flag   = threading.Event()
+        self._is_live     = False   # True while live MT5 session is running
+        self._live_recorded_deals: set = set()  # MT5 deal tickets already in session_store
 
         self._results:    List[dict] = []
         self._wins        = 0
         self._losses      = 0
         self._sim_balance = 10_000.0
         self._start_bal   = 10_000.0
+
+        # Performance tracking
+        self._session_store = SessionStore(start_balance=10_000.0)
 
         # Funded drawdown tracking
         self._daily_start_bal  = 10_000.0
@@ -181,6 +189,8 @@ class QuanterApp(tk.Tk):
         self.configure(bg=_t("BG"))
         self._build_ui()
         self._poll_queue()
+        # Hook window close → save session then quit cleanly
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ─────────────────────────────────────────────────────────────────────────
     #  UI SKELETON
@@ -289,6 +299,7 @@ class QuanterApp(tk.Tk):
         self._feed.recolour()
         self._equity_chart.recolour()
         self._pos_manager.recolour()
+        self._perf_panel.recolour()
         for rb in self._theme_radios:
             try:
                 rb.configure(bg=_t("BG"), fg=_t("TEXT2"), selectcolor=_t("BG3"),
@@ -541,9 +552,11 @@ class QuanterApp(tk.Tk):
         self._btn_live = self._btn(sec_ctrl, "▶  START LIVE",   _t("GREEN"),   self._start_live)
         self._btn_bt   = self._btn(sec_ctrl, "⏮  RUN BACKTEST", _t("ACCENT2"), self._start_backtest)
         self._btn_stop = self._btn(sec_ctrl, "■  STOP",          _t("RED"),     self._stop)
+        self._btn_reset_session = self._btn(sec_ctrl, "↺  RESET SESSION", _t("YELLOW"), self._reset_session_data)
         self._btn_clr_cache = self._btn(sec_ctrl, "🗑  CLEAR DATA CACHE", _t("MUTED"),
                                         self._clear_bt_cache)
-        for b in [self._btn_live, self._btn_bt, self._btn_stop, self._btn_clr_cache]:
+        for b in [self._btn_live, self._btn_bt, self._btn_stop,
+                  self._btn_reset_session, self._btn_clr_cache]:
             b.pack(fill="x", padx=10, pady=2)
         self._btn_stop.config(state="disabled")
         self._cache_lbl = tk.Label(sec_ctrl, text="Cache: empty", bg=_t("BG2"),
@@ -566,7 +579,14 @@ class QuanterApp(tk.Tk):
             _date_entry(row, var, var.get()).pack(side="left")
 
         # ── SIMULATION PARAMETERS ─────────────────────────────────────────────
-        sec_sim, _ = accordion("SIMULATION  PARAMETERS", expanded=False)
+        self._sim_params_open = False
+        sec_sim, _sim_toggle_raw = accordion("SIMULATION  PARAMETERS", expanded=False)
+
+        def _sim_toggle_tracked():
+            self._sim_params_open = not self._sim_params_open
+            _sim_toggle_raw()
+
+        self._sim_accordion_toggle = _sim_toggle_tracked
 
         def _entry(parent_row, default, fg_key="ACCENT", w=12):
             e = tk.Entry(parent_row, bg=_t("BG3"), fg=_t(fg_key),
@@ -607,15 +627,29 @@ class QuanterApp(tk.Tk):
             return self._bal_entry
         labeled_row(sec_sim, "Bal $:", bal_factory)
 
+        # Live-source indicator — shown only during live session
+        self._sim_live_row = tk.Frame(sec_sim, bg=_t("BG2"))
+        _tag(self._sim_live_row, "bg2")
+        self._sim_live_row.pack(fill="x", padx=10, pady=(0, 2))
+        self._sim_live_lbl = tk.Label(
+            self._sim_live_row,
+            text="⬤  Values pulled from MT5 account",
+            bg=_t("BG2"), fg=_t("GREEN"),
+            font=("Courier New", 7, "bold"), anchor="w",
+        )
+        _tag(self._sim_live_lbl, "bg2")
+        self._sim_live_lbl.pack(anchor="w")
+        self._sim_live_row.pack_forget()   # hidden until live connect
+
         _PEPPER_LEV = {
-            "XAUUSD": ["1:10", "1:20", "1:50", "1:100", "1:200"],
+            "XAUUSD": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:300", "1:400", "1:500"],
             "BTCUSD": ["1:2",  "1:5",  "1:10"],
             "EURUSD": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:500"],
             "USDJPY": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:500"],
             "GBPUSD": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:500"],
         }
         _PEPPER_LEV_DEFAULT = {
-            "XAUUSD": "1:100",
+            "XAUUSD": "1:200",
             "BTCUSD": "1:5",
             "EURUSD": "1:100",
             "USDJPY": "1:100",
@@ -816,16 +850,21 @@ class QuanterApp(tk.Tk):
             l2.pack(anchor="w", padx=8, pady=(0, 5))
             return l2
 
-        # ── STATISTICS ────────────────────────────────────────────────────────
-        sec_stats, _ = accordion("STATISTICS", expanded=True)
-        self._v_cycles = tk.StringVar(value="0")
+        # ── SIGNAL STATS ──────────────────────────────────────────────────────
+        sec_sig_stats, _ = accordion("SIGNAL  STATS", expanded=True)
+        self._v_cycles  = tk.StringVar(value="0")
+        self._v_signals = tk.StringVar(value="0")
+        self._v_mode    = tk.StringVar(value="SCALP")
+        stat(sec_sig_stats, "CYCLES SCANNED", self._v_cycles,  _t("ACCENT2"))
+        stat(sec_sig_stats, "SIGNALS FIRED",  self._v_signals, _t("ACCENT"))
+        stat(sec_sig_stats, "MODE",           self._v_mode,    _t("TEXT"), fs=14)
+
+        # ── TRADE STATS ───────────────────────────────────────────────────────
+        sec_trade_stats, _ = accordion("TRADE  STATS", expanded=True)
         self._v_trades = tk.StringVar(value="0")
         self._v_wr     = tk.StringVar(value="—")
-        self._v_mode   = tk.StringVar(value="SCALP")
-        stat(sec_stats, "CYCLES SCANNED", self._v_cycles, _t("ACCENT2"))
-        stat(sec_stats, "TRADE SIGNALS",  self._v_trades, _t("ACCENT"))
-        stat(sec_stats, "WIN RATE",       self._v_wr,     _t("GREEN"))
-        stat(sec_stats, "MODE",           self._v_mode,   _t("TEXT"), fs=14)
+        stat(sec_trade_stats, "REAL TRADES",  self._v_trades, _t("YELLOW"))
+        stat(sec_trade_stats, "WIN RATE",     self._v_wr,     _t("GREEN"))
 
         # ── FUNDED DRAWDOWN ───────────────────────────────────────────────────
         sec_dd, _ = accordion("FUNDED  DRAWDOWN", expanded=True)
@@ -920,6 +959,8 @@ class QuanterApp(tk.Tk):
         _tag(self._chart_panel, "bg")
         self._position_panel = tk.Frame(content, bg=_t("BG"))
         _tag(self._position_panel, "bg")
+        self._perf_panel_frame = tk.Frame(content, bg=_t("BG"))
+        _tag(self._perf_panel_frame, "bg")
 
         self._feed = VirtualFeed(self._feed_panel)
         self._feed.pack(fill="both", expand=True)
@@ -929,6 +970,9 @@ class QuanterApp(tk.Tk):
 
         self._pos_manager = PositionManager(self._position_panel)
         self._pos_manager.pack(fill="both", expand=True)
+
+        self._perf_panel = PerformancePanel(self._perf_panel_frame)
+        self._perf_panel.pack(fill="both", expand=True)
 
         # ── Live MT5 account stats bar (shown only in POSITIONS tab) ──────────
         self._acct_bar = tk.Frame(self._position_panel, bg=_t("BG3"), height=32)
@@ -952,7 +996,7 @@ class QuanterApp(tk.Tk):
             _tag(lbl, "canvas_bg3")
             lbl.pack(side="left", pady=6)
 
-        all_panels   = [self._feed_panel, self._chart_panel, self._position_panel]
+        all_panels   = [self._feed_panel, self._chart_panel, self._position_panel, self._perf_panel_frame]
         all_btns: list = []
 
         def switch(target_panel, active_btn):
@@ -975,11 +1019,16 @@ class QuanterApp(tk.Tk):
                               font=("Courier New", 9, "bold"),
                               bg=_t("BG3"), fg=_t("TEXT2"),
                               relief="flat", pady=5, padx=14, cursor="hand2")
+        btn_perf  = tk.Button(tab_bar, text="PERFORMANCE",
+                              font=("Courier New", 9, "bold"),
+                              bg=_t("BG3"), fg=_t("TEXT2"),
+                              relief="flat", pady=5, padx=14, cursor="hand2")
 
-        all_btns.extend([btn_feed, btn_chart, btn_pos])
-        btn_feed.config( command=lambda: switch(self._feed_panel,     btn_feed))
-        btn_chart.config(command=lambda: switch(self._chart_panel,    btn_chart))
-        btn_pos.config(  command=lambda: switch(self._position_panel, btn_pos))
+        all_btns.extend([btn_feed, btn_chart, btn_pos, btn_perf])
+        btn_feed.config( command=lambda: switch(self._feed_panel,       btn_feed))
+        btn_chart.config(command=lambda: switch(self._chart_panel,      btn_chart))
+        btn_pos.config(  command=lambda: switch(self._position_panel,   btn_pos))
+        btn_perf.config( command=lambda: switch(self._perf_panel_frame, btn_perf))
 
         for b in all_btns:
             _tag(b, "btn_normal")
@@ -1056,6 +1105,43 @@ class QuanterApp(tk.Tk):
         self._update_cache_label()
         self._set_status("Data cache cleared.", _t("MUTED"))
 
+    def _reset_session_data(self):
+        """Persist current session to disk then wipe in-memory state fresh."""
+        self._save_session_to_disk()
+        self._reset_stats()
+        self._set_status("Session reset. Ready for new session.", _t("GREEN"))
+
+    def _save_session_to_disk(self):
+        """Append the current session snapshot to a JSONL log file."""
+        import json, os
+        snap  = self._session_store.snapshot()
+        entry = {
+            "saved_at":      datetime.now(NAIROBI_TZ).isoformat(),
+            "start_balance": snap.get("start_balance"),
+            "balance":       snap.get("balance"),
+            "session_pnl":   snap.get("session_pnl"),
+            "total_trades":  snap.get("total_trades"),
+            "total_signals": snap.get("total_signals"),
+            "win_rate_pct":  snap.get("win_rate_pct"),
+            "max_dd_pct":    snap.get("max_dd_pct"),
+            "daily_rows":    snap.get("daily_rows", []),
+        }
+        log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session_log.jsonl")
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        except Exception:
+            pass
+
+    def _on_close(self):
+        """Save session data then destroy the window."""
+        try:
+            self._stop_flag.set()   # stop any running threads
+            self._save_session_to_disk()
+        except Exception:
+            pass
+        self.destroy()
+
     def _update_cache_label(self):
         try:
             from utils.backtester import Backtester
@@ -1109,6 +1195,24 @@ class QuanterApp(tk.Tk):
         cfg.RISK_PERCENT            = float(self._risk_var.get())
         cfg.TRAIL_DISTANCE_PTS      = self._get_trail_gap()
         cfg.TRAIL_ACTIVATE_PTS      = self._get_trail_act()
+        # Sync GUI trail values into symbol_param so TradeExecutor uses them
+        if hasattr(cfg, "SYMBOL_PARAMS") and isinstance(cfg.SYMBOL_PARAMS, dict):
+            sym = cfg.SYMBOL
+            if sym in cfg.SYMBOL_PARAMS:
+                cfg.SYMBOL_PARAMS[sym]["TRAIL_GAP_PTS"] = self._get_trail_gap()
+                cfg.SYMBOL_PARAMS[sym]["TRAIL_ACT_PTS"] = self._get_trail_act()
+        # Fallback: patch symbol_param method if SYMBOL_PARAMS not directly editable
+        _gap = self._get_trail_gap()
+        _act = self._get_trail_act()
+        _orig_sp = getattr(cfg, "symbol_param", None)
+        if callable(_orig_sp):
+            def _patched_sp(key, _orig=_orig_sp, gap=_gap, act=_act):
+                if key == "TRAIL_GAP_PTS":
+                    return gap
+                if key == "TRAIL_ACT_PTS":
+                    return act
+                return _orig(key)
+            cfg.symbol_param = _patched_sp
         cfg.SESSION_FILTER_ENABLED  = self._session_filter_on.get()
         return cfg
 
@@ -1134,6 +1238,8 @@ class QuanterApp(tk.Tk):
         self._set_status(f"DONE  {t} signals / {n} cycles", _t("GREEN"))
 
     def _reset_stats(self):
+        self._is_live = False   # will be set True by _start_live after connect
+        self._live_recorded_deals = set()
         self._results.clear()
         self._wins = self._losses = 0
         start = self._get_balance()
@@ -1141,10 +1247,12 @@ class QuanterApp(tk.Tk):
         self._sim_balance      = start
         self._daily_start_bal  = start
         self._last_day_checked = None
+        self._session_store.reset(start)
         self._feed.clear()
         self._equity_chart.reset(start)
         self._pos_manager.reset()
         self._v_cycles.set("0")
+        self._v_signals.set("0")
         self._v_trades.set("0")
         self._v_wr.set("—")
         self._v_mode.set(self._mode.get().upper())
@@ -1203,12 +1311,17 @@ class QuanterApp(tk.Tk):
         entry     = r.get("entry")
         sl        = r.get("stop_loss")
 
+        # ── Backtest / trail-simulated path ───────────────────────────────────
+        # When trail_pnl_pts is present the backtester ran a real price replay.
+        # Convert points directly to USD using the risk-dollar amount and the
+        # SL distance (trail gap == initial SL distance).
         if trail_pts is not None and entry and sl:
             sl_pts = abs(entry - sl) / 0.01
             if sl_pts > 0:
                 risk = self._sim_balance * (float(self._risk_var.get()) / 100.0)
                 return round(risk * (trail_pts / sl_pts), 2)
 
+        # ── Live / no-trail path — use TP target + assumed win rate ──────────
         tp_key = {"Trail": "tp1", "TP1": "tp1", "TP2": "tp2", "TP3": "tp3"}.get(
             self._tp_var.get(), "tp1")
         tp = r.get(tp_key)
@@ -1224,57 +1337,50 @@ class QuanterApp(tk.Tk):
 
     def _process_result(self, r: dict):
         self._results.append(r)
+
+        # ── Issue 1: SL = trail gap distance from entry ───────────────────────
+        # Override SL so it sits exactly trail_gap_pts away from entry.
+        # This means the initial broker SL matches the trailing stop distance,
+        # ensuring the trail gap IS the risk distance.
+        sig_type = r.get("signal")
+        if sig_type in ("BUY", "SELL") and r.get("entry"):
+            try:
+                trail_gap  = self._get_trail_gap()   # pts from GUI
+                # Point size per symbol (XAUUSD=0.01, BTCUSD=1, forex=0.00001)
+                _POINT = {"XAUUSD": 0.01, "BTCUSD": 1.0,
+                          "EURUSD": 0.00001, "USDJPY": 0.001, "GBPUSD": 0.00001}
+                point      = _POINT.get(self._symbol_var.get(), 0.01)
+                gap_dist   = trail_gap * point
+                entry_price = float(r["entry"])
+                if sig_type == "BUY":
+                    r = dict(r, stop_loss=round(entry_price - gap_dist, 3))
+                else:
+                    r = dict(r, stop_loss=round(entry_price + gap_dist, 3))
+            except Exception:
+                pass
+
+        # Signal feed: ALL cycles (BUY, SELL, NO TRADE) go to the feed
         self._feed.add_row(r)
 
         sig = r.get("signal")
         n   = len(self._results)
-        t   = sum(1 for x in self._results if x.get("signal") != "NO TRADE")
+        # _v_signals counts BUY/SELL signals detected (fired by engine)
+        # _v_trades  counts real executed MT5 trades (updated by mt5_deals in live)
+        #            or simulated backtest trades (updated here when not live)
+        s   = sum(1 for x in self._results if x.get("signal") in ("BUY", "SELL"))
 
         if n % 10 == 0 or sig in ("BUY", "SELL"):
             self._v_cycles.set(str(n))
-            self._v_trades.set(str(t))
+            self._v_signals.set(str(s))
+            if not self._is_live:
+                # In live mode, _v_trades is updated only by mt5_deals (real trades)
+                real_trades = self._wins + self._losses
+                self._v_trades.set(str(real_trades))
+
+        pnl_for_store: Optional[float] = None
 
         if sig in ("BUY", "SELL"):
-            pnl = self._calc_pnl(r)
-            if pnl is not None:
-                self._sim_balance += pnl
-                ts_raw = r.get("time")
-                if isinstance(ts_raw, datetime):
-                    ts_push = ts_raw
-                elif isinstance(ts_raw, str):
-                    try:
-                        ts_push = datetime.fromisoformat(ts_raw).replace(tzinfo=NAIROBI_TZ)
-                    except Exception:
-                        ts_push = None
-                else:
-                    ts_push = None
-                self._equity_chart.push(self._sim_balance, ts_push)
-                if pnl > 0:
-                    self._wins += 1
-                else:
-                    self._losses += 1
-                total = self._wins + self._losses
-                self._v_wr.set(f"{self._wins/total*100:.0f}%")
-                self._v_wins.set(str(self._wins))
-                self._v_loss.set(str(self._losses))
-                self._update_pnl_display()
-                self._update_funded_gauges(result_time=r.get("time"))
-
-                won = pnl > 0
-                self._pos_manager.add_bt_position({
-                    "symbol":      "XAUUSD",
-                    "direction":   "BUY" if sig == "BUY" else "SELL",
-                    "entry":       r.get("entry"),
-                    "sl":         r.get("stop_loss"),
-                    "tp1":        r.get("tp1"),
-                    "tp2":        r.get("tp2"),
-                    "tp3":        r.get("tp3"),
-                    "lots":       r.get("lot_size"),
-                    "open_time":  r.get("time"),
-                    "pnl":        pnl,
-                    "status":     "TP HIT" if won else "SL HIT",
-                })
-
+            # ── Update "Last Signal" box always (signal info, not trade info) ──
             def fmt(key, dec=3):
                 v = r.get(key)
                 return f"{v:.{dec}f}" if v else "—"
@@ -1295,6 +1401,82 @@ class QuanterApp(tk.Tk):
             ]
             for i, (k, v, c) in enumerate(rows):
                 self._last_lines[i].config(text=f"{k:<9} {v}", fg=c)
+
+            # ── Backtest only: simulate P&L, update equity, add to positions ──
+            # In live mode, real trade data arrives via mt5_deals / mt5_account.
+            # Mixing simulated P&L with live signals causes the phantom equity
+            # spike and fake position rows you see in the screenshots.
+            if not self._is_live:
+                pnl = self._calc_pnl(r)
+                if pnl is not None:
+                    pnl_for_store = pnl
+                    self._sim_balance += pnl
+
+                    ts_raw = r.get("time")
+                    if isinstance(ts_raw, datetime):
+                        ts_push = ts_raw
+                    elif isinstance(ts_raw, str):
+                        try:
+                            ts_push = datetime.fromisoformat(ts_raw).replace(tzinfo=NAIROBI_TZ)
+                        except Exception:
+                            ts_push = None
+                    else:
+                        ts_push = None
+
+                    # Equity chart — trade-triggered updates only
+                    self._equity_chart.push(self._sim_balance, ts_push)
+
+                    if pnl > 0:
+                        self._wins += 1
+                    else:
+                        self._losses += 1
+                    total = self._wins + self._losses
+                    self._v_wr.set(f"{self._wins/total*100:.0f}%")
+                    self._v_wins.set(str(self._wins))
+                    self._v_loss.set(str(self._losses))
+                    self._update_pnl_display()
+                    self._update_funded_gauges(result_time=r.get("time"))
+
+                    trail_exit_price = r.get("trail_exit")
+                    trail_pts        = r.get("trail_pnl_pts")
+
+                    # Status derived from trail replay outcome, not random draw
+                    if trail_pts is not None:
+                        trade_status = "TP HIT" if trail_pts >= 0 else "SL HIT"
+                    else:
+                        trade_status = "TP HIT" if pnl > 0 else "SL HIT"
+
+                    # Positions panel: only backtest-simulated trades
+                    self._pos_manager.add_bt_position({
+                        "symbol":        r.get("symbol", self._symbol_var.get()),
+                        "direction":     sig,
+                        "entry":         r.get("entry"),
+                        "sl":            r.get("stop_loss"),
+                        "tp1":           r.get("tp1"),
+                        "tp2":           r.get("tp2"),
+                        "tp3":           r.get("tp3"),
+                        "lots":          r.get("lot_size"),
+                        "open_time":     r.get("time"),
+                        "pnl":           pnl,
+                        "trail_exit":    trail_exit_price,
+                        "trail_pnl_pts": trail_pts,
+                        "status":        trade_status,
+                    })
+
+        # ── Feed session store (all cycles — for gate kill tracking) ──────────
+        ts_obj = r.get("time")
+        if not isinstance(ts_obj, datetime):
+            ts_obj = datetime.now(NAIROBI_TZ)
+        elif ts_obj.tzinfo is None:
+            ts_obj = ts_obj.replace(tzinfo=NAIROBI_TZ)
+
+        self._session_store.record_cycle(
+            ts          = ts_obj,
+            signal      = sig or "NO TRADE",
+            pnl_usd     = pnl_for_store,   # None for no-trade cycles
+            new_balance = self._sim_balance,
+            kill_gate   = r.get("kill_gate"),
+        )
 
     # ─────────────────────────────────────────────────────────────────────────
     #  QUEUE POLLING
@@ -1343,18 +1525,45 @@ class QuanterApp(tk.Tk):
                     losses = d.get("losses",  0)
                     net    = d.get("net_pnl", 0.0)
                     bal    = d.get("balance",  self._start_bal)
+                    deals  = d.get("deals",   [])   # list of {profit, time} dicts
                     total  = wins + losses
                     self._wins   = wins
                     self._losses = losses
                     self._v_wins.set(str(wins))
                     self._v_loss.set(str(losses))
-                    self._v_trades.set(str(total))
+                    self._v_trades.set(str(total))   # real MT5 executed trades only
                     if total > 0:
                         self._v_wr.set(f"{wins/total*100:.0f}%")
                     sign = "+" if net >= 0 else ""
                     self._v_pnl.set(f"{sign}${net:,.2f}")
                     pct = net / self._start_bal * 100 if self._start_bal else 0
                     self._v_pct.set(f"{'+'if pct>=0 else ''}{pct:.1f}%")
+                    self._sim_balance = bal
+                    self._update_funded_gauges()
+
+                    # Feed each NEW closed deal into session_store so Performance
+                    # panel equity curve, drawdown, and daily table are real.
+                    # _acct_poll sends cumulative deals every 3s — deduplicate.
+                    for deal in deals:
+                        ticket = deal.get("ticket")
+                        if ticket and ticket in self._live_recorded_deals:
+                            continue
+                        if ticket:
+                            self._live_recorded_deals.add(ticket)
+                        deal_pnl  = deal.get("profit", 0.0)
+                        deal_time = deal.get("time")
+                        if not isinstance(deal_time, datetime):
+                            deal_time = datetime.now(NAIROBI_TZ)
+                        elif deal_time.tzinfo is None:
+                            deal_time = deal_time.replace(tzinfo=NAIROBI_TZ)
+                        sig_str = "BUY" if deal.get("type", 1) == 0 else "SELL"
+                        self._session_store.record_cycle(
+                            ts          = deal_time,
+                            signal      = sig_str,
+                            pnl_usd     = deal_pnl,
+                            new_balance = bal,
+                            kill_gate   = None,
+                        )
 
                 elif kind == "mt5_refresh_positions":
                     try:
@@ -1367,6 +1576,12 @@ class QuanterApp(tk.Tk):
                     break
 
         except queue.Empty:
+            pass
+
+        # Refresh performance panel every poll cycle
+        try:
+            self._perf_panel.refresh(self._session_store.snapshot())
+        except Exception:
             pass
 
         self.after(150, self._poll_queue)
@@ -1394,7 +1609,50 @@ class QuanterApp(tk.Tk):
                 if not system.data_provider.connect():
                     q.put({"kind": "status", "text": "MT5 CONNECT FAILED", "color": _t("RED")})
                     return
+
+                # ── Populate balance & leverage from live MT5 account ─────────
+                try:
+                    acct = mt5.account_info()
+                    if acct:
+                        live_bal = float(acct.balance)
+                        live_lev = int(acct.leverage)
+                        # Push to GUI fields from the main thread via after()
+                        def _sync_acct_fields(bal=live_bal, lev=live_lev):
+                            try:
+                                self._bal_entry.config(state="normal")
+                                self._bal_entry.delete(0, "end")
+                                self._bal_entry.insert(0, f"{bal:,.2f}")
+                                # Match leverage to nearest option in menu, or set as-is
+                                lev_str = f"1:{lev}"
+                                menu    = self._lev_menu
+                                if menu:
+                                    opts = [menu["menu"].entrycget(i, "label")
+                                            for i in range(menu["menu"].index("end") + 1)]
+                                    if lev_str not in opts:
+                                        # Add the broker's actual leverage to menu
+                                        menu["menu"].add_command(
+                                            label=lev_str,
+                                            command=lambda v=lev_str: self._lev_var.set(v))
+                                self._lev_var.set(lev_str)
+                                # Update start balance tracking
+                                self._start_bal       = live_bal
+                                self._sim_balance     = live_bal
+                                self._daily_start_bal = live_bal
+                                self._session_store.reset(live_bal)
+                                self._equity_chart.reset(live_bal)
+                                self._v_start.set(f"${live_bal:,.2f}")
+                                # Open SIMULATION PARAMETERS if currently collapsed,
+                                # and show the "pulled from MT5" badge
+                                if not self._sim_params_open:
+                                    self._sim_accordion_toggle()
+                                self._sim_live_row.pack(fill="x", padx=10, pady=(0, 2))
+                            except Exception:
+                                pass
+                        self.after(0, _sync_acct_fields)
+                except Exception:
+                    pass
                 q.put({"kind": "status", "text": "LIVE  SCANNING…", "color": _t("GREEN")})
+                self.after(0, lambda: setattr(self, "_is_live", True))
 
                 self._pos_manager.set_mode(live=True, config=cfg)
 
@@ -1432,10 +1690,22 @@ class QuanterApp(tk.Tk):
                                 net    = sum(d.profit for d in session_deals)
                                 if session_deals:
                                     q.put({"kind": "mt5_deals", "data": {
-                                        "wins":   wins,
-                                        "losses": losses,
+                                        "wins":    wins,
+                                        "losses":  losses,
                                         "net_pnl": net,
                                         "balance": float(info.balance) if info else 0.0,
+                                        # Pass per-deal detail so Performance panel
+                                        # can build a real equity curve from actual trades
+                                        "deals": [
+                                            {
+                                                "ticket": int(d.order),
+                                                "profit": float(d.profit),
+                                                "time":   datetime.fromtimestamp(
+                                                              d.time, tz=NAIROBI_TZ),
+                                                "type":   d.type,
+                                            }
+                                            for d in session_deals
+                                        ],
                                     }})
 
                             q.put({"kind": "mt5_refresh_positions"})
@@ -1449,7 +1719,7 @@ class QuanterApp(tk.Tk):
 
                 while not stop.is_set():
                     try:
-                        signal = system.run_cycle()
+                        signal, telem = system.run_cycle()
                         q.put({"kind": "result", "data": {
                             "time":          datetime.now(NAIROBI_TZ),
                             "signal":        signal.signal,
@@ -1462,6 +1732,7 @@ class QuanterApp(tk.Tk):
                             "lot_size":      signal.lot_size,
                             "trail_exit":    None,
                             "trail_pnl_pts": None,
+                            "kill_gate":     telem.kill_label,
                         }})
                     except Exception as exc:
                         q.put({"kind": "status", "text": f"ERR: {exc}", "color": _t("RED")})
@@ -1469,7 +1740,12 @@ class QuanterApp(tk.Tk):
                         if stop.is_set(): break
                         time.sleep(0.5)
 
+                self._is_live = False
                 self._pos_manager.set_mode(live=False)
+                try:
+                    self._sim_live_row.pack_forget()
+                except Exception:
+                    pass
                 system.data_provider.disconnect()
             except Exception as exc:
                 q.put({"kind": "status", "text": f"ERROR: {exc}", "color": _t("RED")})
@@ -1529,6 +1805,7 @@ class QuanterApp(tk.Tk):
                     "lot_size":      r.get("lot_size"),
                     "trail_exit":    r.get("trail_exit"),
                     "trail_pnl_pts": r.get("trail_pnl_pts"),
+                    "kill_gate":     r.get("kill_gate", ""),
                 } for r in results]
                 q.put({"kind": "batch", "data": payload})
             except Exception as exc:

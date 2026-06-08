@@ -302,8 +302,10 @@ class ScalpEngine:
         entry_price = current_price
         buf         = self.SL_BUFFER_PTS / 10.0
 
-        sl = round(bos.impulse_start - buf, 3) if direction == "bullish" \
-             else round(bos.impulse_start + buf, 3)
+        # SL: placed just beyond the nearest M1 swing low/high (last 5 bars),
+        # NOT the distant BOS impulse origin which can be 40+ pts away.
+        # Falls back to BOS level - buffer if no recent swing is found.
+        sl = self._calc_tight_sl(df_m1, direction, bos.bos_level, entry_price)
 
         path_tag = "PATH-A-CONT" if (in_continuation and not pulled_back) else "PATH-A"
 
@@ -390,8 +392,12 @@ class ScalpEngine:
             return TradeSignal("NO TRADE", f"SCALP-B: volatility {avg_range:.2f}pts too low")
 
         buf_sl = self.SL_BUFFER_PTS / 10.0
-        sl = round(cons.low - buf_sl, 3) if direction == "bullish" \
-             else round(cons.high + buf_sl, 3)
+        # For Path B, SL sits just beyond the consolidation boundary —
+        # this is already tight (cons range < CONS_MAX_RANGE = 5pts).
+        # Apply the same max-SL cap so a wide consolidation can't create huge risk.
+        raw_sl = round(cons.low - buf_sl, 3) if direction == "bullish" \
+                 else round(cons.high + buf_sl, 3)
+        sl = self._cap_sl(raw_sl, close, direction)
 
         self.log.info(
             f"  ✅ Path B BREAKOUT {direction.upper()} | "
@@ -624,9 +630,10 @@ class ScalpEngine:
         if bos_level:
             self._register_fired_bos(bos_level, direction)
 
+        sl_dist_pts = round(abs(entry_price - sl) / 0.01, 1)
         self.log.info(
             f"  🟢 {signal_type} @ {entry_price:.3f} | "
-            f"SL={sl:.3f} TP={tp_full:.3f} (2500pt) | "
+            f"SL={sl:.3f} ({sl_dist_pts}pts) TP={tp_full:.3f} (2500pt) | "
             f"Trail=500pt/act=100pt | lots={lot_size} [{path}]"
         )
 
@@ -735,6 +742,65 @@ class ScalpEngine:
             f"risk={risk_pct}% ({risk_amount:.2f}) sl_dist={sl_distance:.4f}"
         )
         return lots
+
+    def _cap_sl(self, sl: float, entry: float, direction: str) -> float:
+        """
+        Hard cap: SL must never be more than MAX_SL_PTS away from entry.
+        If the calculated SL is further, pull it in to the cap distance.
+        MAX_SL_PTS = 15 pts (0.15 price units on XAUUSD) — ~1.5× the
+        typical M1 range, tight enough for a scalp, wide enough to avoid
+        being stopped by normal noise.
+        """
+        MAX_SL_PTS  = 15.0
+        max_dist    = MAX_SL_PTS * 0.01   # price units
+        buf         = self.SL_BUFFER_PTS  * 0.01
+        if direction == "bullish":
+            min_allowed = entry - max_dist
+            return round(max(sl, min_allowed), 3)
+        else:
+            max_allowed = entry + max_dist
+            return round(min(sl, max_allowed), 3)
+
+    def _calc_tight_sl(
+        self,
+        df_m1:     pd.DataFrame,
+        direction: str,
+        bos_level: float,
+        entry:     float,
+    ) -> float:
+        """
+        Compute a tight SL from the most recent M1 swing low/high (last 5 bars),
+        then cap it with _cap_sl so it can never be more than MAX_SL_PTS away.
+
+        Logic:
+          Bullish entry → SL below the lowest M1 low in the last 5 bars,
+                          but no further than the BOS level - buffer.
+          Bearish entry → SL above the highest M1 high in the last 5 bars,
+                          but no higher than the BOS level + buffer.
+        Falls back to BOS level ± buffer when no valid swing is found.
+        """
+        buf = self.SL_BUFFER_PTS * 0.01
+        n   = min(5, len(df_m1))
+        recent = df_m1.iloc[-n:]
+
+        if direction == "bullish":
+            swing_low = float(recent["low"].min())
+            raw_sl    = round(swing_low - buf, 3)
+            # Don't place SL below the BOS level (that's the structural floor)
+            raw_sl    = max(raw_sl, round(bos_level - buf, 3))
+        else:
+            swing_high = float(recent["high"].max())
+            raw_sl     = round(swing_high + buf, 3)
+            # Don't place SL above the BOS level (structural ceiling)
+            raw_sl     = min(raw_sl, round(bos_level + buf, 3))
+
+        capped = self._cap_sl(raw_sl, entry, direction)
+        self.log.info(
+            f"  SL calc: swing={'low' if direction=='bullish' else 'high'} "
+            f"raw_sl={raw_sl:.3f} → capped={capped:.3f} "
+            f"(max {15}pts from entry={entry:.3f})"
+        )
+        return capped
 
     def _no_trade(self, reason: str) -> TradeSignal:
         self.log.info(f"  ❌ NO TRADE — {reason}")
