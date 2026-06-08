@@ -466,32 +466,208 @@ class VirtualFeed(tk.Frame):
 #  EQUITY CHART
 # ─────────────────────────────────────────────────────────────────────────────
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  EQUITY CHART  —  interactive, time-axis, zoom + pan
+# ─────────────────────────────────────────────────────────────────────────────
+
 class EquityChart(tk.Frame):
-    PAD = (60, 24, 24, 44)
+    """
+    Interactive equity curve.
+
+    Data model
+    ----------
+    _data : list of (datetime, float)  — one point per completed trade
+    _view : (t_min, t_max) in epoch-seconds — the visible window
+
+    Interaction
+    -----------
+    Scroll wheel  : zoom in/out centred on cursor
+    Left drag     : pan left / right
+    Right-click   : reset view to full range
+    Hover         : crosshair + tooltip (balance, date/time)
+
+    Date axis labels
+    ----------------
+    The label format is chosen dynamically by visible span:
+      > 180 days  →  "Jan 2025"
+      30–180 days →  "Jan 15"
+      1–30 days   →  "Jan 15 09:00"
+      < 1 day     →  "09:00"  (HH:MM only)
+    Tick density is capped so labels never overlap.
+    """
+
+    PAD = (66, 20, 28, 48)   # left, right, top, bottom
+    ZOOM_FACTOR  = 0.15       # fraction of span to shrink/expand per scroll step
+    MIN_SPAN_S   = 60         # minimum visible window = 1 minute
+    _NICE_STEPS  = [
+        60, 300, 600, 1800, 3600, 7200, 6*3600, 12*3600,
+        86400, 2*86400, 7*86400, 14*86400, 30*86400,
+        60*86400, 90*86400, 180*86400, 365*86400,
+    ]
 
     def __init__(self, parent: tk.Widget, **kwargs):
         super().__init__(parent, bg=_t("BG"), **kwargs)
         _tag(self, "bg")
-        self._c = tk.Canvas(self, bg=_t("BG"), highlightthickness=0)
-        _tag(self._c, "canvas_w")
-        self._c.pack(fill="both", expand=True)
-        self._c.bind("<Configure>", lambda e: self._schedule_redraw())
-        self._points:  List[float] = []
-        self._start:   float       = 0.0
-        self._pending: bool        = False
+        c = tk.Canvas(self, bg=_t("BG"), highlightthickness=0, cursor="crosshair")
+        _tag(c, "canvas_w")
+        c.pack(fill="both", expand=True)
+        self._c = c
+
+        # State
+        self._data:    List[Tuple[datetime, float]] = []
+        self._start:   float  = 0.0
+        self._pending: bool   = False
+
+        # View window (epoch seconds)
+        self._vmin: float = 0.0
+        self._vmax: float = 1.0
+
+        # Pan state
+        self._drag_x:    Optional[int]   = None
+        self._drag_vmin: Optional[float] = None
+        self._drag_vmax: Optional[float] = None
+
+        # Hover crosshair
+        self._hover_x: Optional[int] = None
+
+        # Bindings
+        c.bind("<Configure>",       lambda e: self._schedule_redraw())
+        c.bind("<MouseWheel>",      self._on_scroll)
+        c.bind("<Button-4>",        self._on_scroll)   # Linux scroll up
+        c.bind("<Button-5>",        self._on_scroll)   # Linux scroll down
+        c.bind("<ButtonPress-1>",   self._on_drag_start)
+        c.bind("<B1-Motion>",       self._on_drag)
+        c.bind("<ButtonRelease-1>", self._on_drag_end)
+        c.bind("<Button-3>",        self._reset_view)
+        c.bind("<Motion>",          self._on_hover)
+        c.bind("<Leave>",           self._on_leave)
+
+    # ── Public API ─────────────────────────────────────────────────────────────
 
     def reset(self, start: float):
-        self._points = [start]
-        self._start  = start
+        self._data  = []
+        self._start = start
         self._schedule_redraw()
 
-    def push(self, balance: float):
-        self._points.append(balance)
+    def push(self, balance: float, ts: Optional[datetime] = None):
+        if ts is None:
+            ts = datetime.now(NAIROBI_TZ)
+        self._data.append((ts, balance))
+        # On the first or second point, fit the whole range
+        if len(self._data) <= 2:
+            self._fit_view()
+        # Auto-scroll right only if view was already at the right edge
+        elif self._vmax >= self._epoch(self._data[-2][0]) - 1:
+            self._fit_view_right()
         self._schedule_redraw()
 
     def recolour(self):
         self._c.configure(bg=_t("BG"))
         self._schedule_redraw()
+
+    # ── View helpers ───────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _epoch(dt: datetime) -> float:
+        return dt.timestamp()
+
+    def _fit_view(self):
+        if not self._data:
+            return
+        ts = [self._epoch(d[0]) for d in self._data]
+        span = max(ts) - min(ts)
+        pad  = max(span * 0.05, 60)
+        self._vmin = min(ts) - pad
+        self._vmax = max(ts) + pad
+
+    def _fit_view_right(self):
+        """Keep the right edge just past the newest point."""
+        if not self._data:
+            return
+        newest = self._epoch(self._data[-1][0])
+        span   = self._vmax - self._vmin
+        self._vmax = newest + span * 0.05
+        self._vmin = self._vmax - span
+
+    def _clamp_view(self):
+        if not self._data:
+            return
+        ts   = [self._epoch(d[0]) for d in self._data]
+        lo   = min(ts)
+        hi   = max(ts)
+        span = self._vmax - self._vmin
+        span = max(span, self.MIN_SPAN_S)
+        # Don't let the view slide entirely off the data
+        if self._vmax < lo:
+            self._vmax = lo + span * 0.1
+            self._vmin = self._vmax - span
+        if self._vmin > hi:
+            self._vmin = hi - span * 0.1
+            self._vmax = self._vmin + span
+        self._vmax = self._vmin + span
+
+    # ── Interaction ────────────────────────────────────────────────────────────
+
+    def _on_scroll(self, event):
+        if not self._data:
+            return
+        W = self._c.winfo_width()
+        pl, pr, pt, pb = self.PAD
+        cw   = W - pl - pr
+        # Cursor fraction within the chart area
+        frac = max(0.0, min(1.0, (event.x - pl) / max(cw, 1)))
+        span = self._vmax - self._vmin
+
+        if hasattr(event, "delta") and event.delta != 0:
+            zoom_in = event.delta > 0
+        else:
+            zoom_in = (event.num == 4)
+
+        factor = self.ZOOM_FACTOR
+        delta  = span * factor * (-1 if zoom_in else 1)
+        new_span = max(self.MIN_SPAN_S, span + delta)
+
+        pivot       = self._vmin + frac * span
+        self._vmin  = pivot - frac * new_span
+        self._vmax  = pivot + (1 - frac) * new_span
+        self._clamp_view()
+        self._schedule_redraw()
+
+    def _on_drag_start(self, event):
+        self._drag_x    = event.x
+        self._drag_vmin = self._vmin
+        self._drag_vmax = self._vmax
+
+    def _on_drag(self, event):
+        if self._drag_x is None:
+            return
+        W  = self._c.winfo_width()
+        pl, pr, pt, pb = self.PAD
+        cw   = max(1, W - pl - pr)
+        span = self._drag_vmax - self._drag_vmin
+        dx   = event.x - self._drag_x
+        shift = -dx / cw * span
+        self._vmin = self._drag_vmin + shift
+        self._vmax = self._drag_vmax + shift
+        self._clamp_view()
+        self._schedule_redraw()
+
+    def _on_drag_end(self, event):
+        self._drag_x = None
+
+    def _reset_view(self, event=None):
+        self._fit_view()
+        self._schedule_redraw()
+
+    def _on_hover(self, event):
+        self._hover_x = event.x
+        self._schedule_redraw()
+
+    def _on_leave(self, event):
+        self._hover_x = None
+        self._schedule_redraw()
+
+    # ── Drawing ────────────────────────────────────────────────────────────────
 
     def _schedule_redraw(self):
         if not self._pending:
@@ -502,138 +678,729 @@ class EquityChart(tk.Frame):
         self._pending = False
         self._redraw()
 
-    def _downsample(self, points, max_pts):
-        n = len(points)
-        if n <= max_pts:
-            return points
-        bucket = max(1, n // (max_pts // 2))
-        out = []
-        for i in range(0, n, bucket):
-            chunk = points[i: i + bucket]
-            if not chunk:
-                continue
-            mn, mx = min(chunk), max(chunk)
-            if abs(chunk[0] - mn) <= abs(chunk[0] - mx):
-                out.extend([mn, mx])
-            else:
-                out.extend([mx, mn])
-        return out
+    def _nice_tick_step(self, span_s: float, max_ticks: int) -> float:
+        """Return the largest step from _NICE_STEPS that gives ≤ max_ticks ticks."""
+        for step in self._NICE_STEPS:
+            if span_s / step <= max_ticks:
+                return step
+        return self._NICE_STEPS[-1]
+
+    def _fmt_tick(self, ts: float, span_s: float) -> str:
+        dt = datetime.fromtimestamp(ts, tz=NAIROBI_TZ)
+        if span_s > 180 * 86400:
+            return dt.strftime("%b %Y")
+        if span_s > 30 * 86400:
+            return dt.strftime("%b %d")
+        if span_s > 86400:
+            return dt.strftime("%b %d\n%H:%M")
+        return dt.strftime("%H:%M")
 
     def _redraw(self):
         c  = self._c
         c.delete("all")
         W  = c.winfo_width()
         H  = c.winfo_height()
-        if W < 20 or H < 20 or len(self._points) < 2:
-            return
         pl, pr, pt, pb = self.PAD
         cw = W - pl - pr
         ch = H - pt - pb
-        pts = self._downsample(self._points, max_pts=cw * 2)
-        n   = len(pts)
-        mn  = min(pts)
-        mx  = max(pts)
-        rng = mx - mn if mx != mn else 1.0
 
-        def cx(i): return pl + i / (n - 1) * cw
-        def cy(v): return pt + (1 - (v - mn) / rng) * ch
+        if W < 60 or H < 60:
+            return
 
-        for frac in [0, 0.25, 0.5, 0.75, 1.0]:
+        # ── Empty state ──
+        if len(self._data) < 2:
+            c.create_text(W // 2, H // 2,
+                          text="No trades yet  —  run a backtest to see the equity curve",
+                          fill=_t("MUTED"), font=FONT_LABEL, anchor="center")
+            c.create_text(pl, 10, text="EQUITY CURVE",
+                          anchor="w", fill=_t("MUTED"),
+                          font=("Courier New", 8, "bold"))
+            # Draw empty axes
+            c.create_line(pl, pt, pl, pt + ch, fill=_t("BORDER"), width=1)
+            c.create_line(pl, pt + ch, pl + cw, pt + ch, fill=_t("BORDER"), width=1)
+            return
+
+        # ── Coordinate helpers ──
+        span = max(self._vmax - self._vmin, self.MIN_SPAN_S)
+
+        def cx(ts: float) -> float:
+            return pl + (ts - self._vmin) / span * cw
+
+        # Visible data points only
+        vis = [(self._epoch(dt), bal)
+               for dt, bal in self._data
+               if self._vmin - span * 0.01 <= self._epoch(dt) <= self._vmax + span * 0.01]
+
+        # Y range from ALL data (not just visible) so scale is stable
+        all_bals = [b for _, b in self._data]
+        mn_all   = min(all_bals)
+        mx_all   = max(all_bals)
+        # Expand to include start balance
+        mn_all   = min(mn_all, self._start)
+        mx_all   = max(mx_all, self._start)
+        y_rng    = mx_all - mn_all if mx_all != mn_all else max(mx_all * 0.01, 1.0)
+        # Add 8% padding above and below
+        mn_y     = mn_all - y_rng * 0.08
+        mx_y     = mx_all + y_rng * 0.08
+        y_rng2   = mx_y - mn_y
+
+        def cy(v: float) -> float:
+            return pt + (1 - (v - mn_y) / y_rng2) * ch
+
+        # ── Axes ──
+        c.create_line(pl, pt, pl, pt + ch,       fill=_t("BORDER"), width=1)
+        c.create_line(pl, pt + ch, pl + cw, pt + ch, fill=_t("BORDER"), width=1)
+
+        # ── Y grid lines & labels (5 fixed fractions) ──
+        for frac in [0.0, 0.25, 0.5, 0.75, 1.0]:
             gy  = pt + frac * ch
-            val = mx - frac * rng
-            c.create_line(pl, gy, W - pr, gy, fill=_t("BORDER"), dash=(4, 6))
+            val = mx_y - frac * y_rng2
+            c.create_line(pl, gy, pl + cw, gy,
+                          fill=_t("BORDER"), dash=(3, 6), width=1)
             c.create_text(pl - 6, gy, text=f"${val:,.0f}",
                           anchor="e", fill=_t("TEXT2"), font=FONT_TINY)
 
-        if mn <= self._start <= mx:
+        # ── Start balance reference line ──
+        if mn_y <= self._start <= mx_y:
             sy = cy(self._start)
-            c.create_line(pl, sy, W - pr, sy, fill=_t("MUTED"), dash=(2, 8))
-            c.create_text(W - pr + 2, sy, text="START",
+            c.create_line(pl, sy, pl + cw, sy,
+                          fill=_t("MUTED"), dash=(2, 8), width=1)
+            c.create_text(pl + cw + 3, sy, text="START",
                           anchor="w", fill=_t("MUTED"), font=FONT_TINY)
 
-        raw_peak_idx = self._points.index(max(self._points))
-        raw_peak_val = self._points[raw_peak_idx]
-        ds_ratio = (n - 1) / max(1, len(self._points) - 1)
-        if raw_peak_val > self._start * 1.02 and raw_peak_idx < len(self._points) - 1:
-            peak_x = cx(raw_peak_idx * ds_ratio)
-            peak_y = cy(raw_peak_val)
-            c.create_line(peak_x, peak_y, peak_x, pt + ch,
+        # ── X axis ticks ──
+        max_ticks    = max(3, cw // 90)
+        tick_step    = self._nice_tick_step(span, max_ticks)
+        first_tick_t = (int(self._vmin / tick_step) + 1) * tick_step
+        tick_t       = first_tick_t
+        while tick_t <= self._vmax:
+            tx = cx(tick_t)
+            if pl <= tx <= pl + cw:
+                c.create_line(tx, pt + ch, tx, pt + ch + 4,
+                              fill=_t("TEXT2"), width=1)
+                lbl = self._fmt_tick(tick_t, span)
+                c.create_text(tx, H - pb + 6, text=lbl,
+                              anchor="n", fill=_t("TEXT2"), font=FONT_TINY,
+                              justify="center")
+                # Faint vertical guide
+                c.create_line(tx, pt, tx, pt + ch,
+                              fill=_t("BORDER"), dash=(1, 8), width=1)
+            tick_t += tick_step
+
+        # ── Equity line (visible segment only) ──
+        if len(vis) >= 2:
+            # Build full list of visible coords
+            coords = [(cx(t), cy(b)) for t, b in vis]
+
+            # Colour segments green/red by direction
+            for i in range(1, len(coords)):
+                x0, y0 = coords[i - 1]
+                x1, y1 = coords[i]
+                going_up = vis[i][1] >= vis[i - 1][1]
+                col = _t("GREEN") if going_up else _t("RED")
+                c.create_line(x0, y0, x1, y1, fill=col, width=2, smooth=False)
+
+            # Last point dot
+            lx, ly = coords[-1]
+            c.create_oval(lx - 4, ly - 4, lx + 4, ly + 4,
+                          fill=_t("ACCENT"), outline="")
+
+        # ── Peak marker ──
+        all_epochs   = [self._epoch(d[0]) for d in self._data]
+        peak_idx     = all_bals.index(max(all_bals))
+        peak_val     = all_bals[peak_idx]
+        peak_ts      = all_epochs[peak_idx]
+        if peak_val > self._start * 1.02 and self._vmin <= peak_ts <= self._vmax:
+            px = cx(peak_ts)
+            py = cy(peak_val)
+            c.create_line(px, py, px, pt + ch,
                           fill=_t("YELLOW"), dash=(3, 5), width=1)
-            c.create_text(peak_x + 4, peak_y - 6, text="▲ PEAK",
+            c.create_text(px + 4, py - 6, text="▲ PEAK",
                           anchor="sw", fill=_t("YELLOW"),
                           font=("Courier New", 7, "bold"))
 
-        coords = [(cx(i), cy(v)) for i, v in enumerate(pts)]
-        green_runs: List[List] = []
-        red_runs:   List[List] = []
-        cur_green: List = []
-        cur_red:   List = []
+        # ── Crosshair + tooltip on hover ──
+        if self._hover_x is not None and pl <= self._hover_x <= pl + cw:
+            hx = self._hover_x
+            c.create_line(hx, pt, hx, pt + ch,
+                          fill=_t("ACCENT"), dash=(2, 4), width=1)
 
-        for i in range(1, n):
-            going_up = pts[i] >= pts[i - 1]
-            seg = (coords[i - 1], coords[i])
-            if going_up:
-                if cur_red:
-                    cur_red.append(coords[i - 1])
-                    red_runs.append(cur_red)
-                    cur_red = []
-                cur_green.extend(seg)
-            else:
-                if cur_green:
-                    cur_green.append(coords[i - 1])
-                    green_runs.append(cur_green)
-                    cur_green = []
-                cur_red.extend(seg)
+            # Find nearest data point
+            hover_t = self._vmin + (hx - pl) / cw * span
+            if self._data:
+                nearest = min(self._data, key=lambda d: abs(self._epoch(d[0]) - hover_t))
+                n_t     = self._epoch(nearest[0])
+                n_bal   = nearest[1]
+                ny      = cy(n_bal)
 
-        if cur_green: green_runs.append(cur_green)
-        if cur_red:   red_runs.append(cur_red)
+                # Horizontal line to y-axis
+                c.create_line(pl, ny, pl + cw, ny,
+                              fill=_t("ACCENT2"), dash=(1, 6), width=1)
 
-        def draw_run(run, col):
-            if len(run) >= 2:
-                flat = [v for pt_ in run for v in pt_]
-                c.create_line(*flat, fill=col, width=2, smooth=False)
+                # Tooltip box
+                dt_str  = nearest[0].strftime("%Y-%m-%d  %H:%M")
+                pnl_    = n_bal - self._start
+                sign    = "+" if pnl_ >= 0 else ""
+                tip_lines = [
+                    dt_str,
+                    f"Balance:  ${n_bal:,.2f}",
+                    f"PnL:      {sign}${pnl_:,.2f}",
+                ]
+                tip_text = "\n".join(tip_lines)
+                tw, th   = 160, 52
+                # Position tooltip: prefer right of cursor, flip if near edge
+                tx = hx + 10 if hx + 10 + tw < pl + cw else hx - 10 - tw
+                # Prefer above the cursor dot, flip if near top
+                ty = ny - th - 8 if ny - th - 8 > pt else ny + 8
+                c.create_rectangle(tx, ty, tx + tw, ty + th,
+                                   fill=_t("BG3"), outline=_t("BORDER"), width=1)
+                c.create_text(tx + 8, ty + 8, text=tip_text,
+                              anchor="nw", fill=_t("TEXT"), font=FONT_TINY,
+                              justify="left")
 
-        for run in green_runs: draw_run(run, _t("GREEN"))
-        for run in red_runs:   draw_run(run, _t("RED"))
+                # Dot at nearest point
+                nx_ = cx(n_t)
+                c.create_oval(nx_ - 5, ny - 5, nx_ + 5, ny + 5,
+                              fill=_t("ACCENT"), outline=_t("BG"), width=2)
 
-        lx, ly = coords[-1]
-        c.create_oval(lx - 4, ly - 4, lx + 4, ly + 4, fill=_t("ACCENT"), outline="")
-
-        step = max(1, n // 8)
-        for i in range(0, n, step):
-            orig_i = int(i / ds_ratio) if ds_ratio else i
-            c.create_text(cx(i), H - pb + 14, text=str(orig_i),
-                          fill=_t("TEXT2"), font=FONT_TINY)
-
-        c.create_text(pl, 10, text="BALANCE CURVE  (trade #)",
+        # ── Title + summary ──
+        c.create_text(pl, 10, text="EQUITY CURVE",
                       anchor="w", fill=_t("MUTED"),
                       font=("Courier New", 8, "bold"))
-        final = self._points[-1]
-        pnl   = final - self._start
-        sign  = "+" if pnl >= 0 else ""
-        c.create_text(W - pr, 10, anchor="e",
-                      text=f"NET {sign}${pnl:,.2f}  |  {len(self._points)-1} trades",
-                      fill=_t("GREEN") if pnl >= 0 else _t("RED"),
-                      font=("Courier New", 8, "bold"))
+        if self._data:
+            final = self._data[-1][1]
+            pnl   = final - self._start
+            sign  = "+" if pnl >= 0 else ""
+            n_tr  = len(self._data)
+            c.create_text(pl + cw, 10, anchor="e",
+                          text=f"NET {sign}${pnl:,.2f}  ·  {n_tr} trades  ·  "
+                               f"scroll=zoom  drag=pan  right-click=reset",
+                          fill=_t("GREEN") if pnl >= 0 else _t("RED"),
+                          font=("Courier New", 8, "bold"))
 
-        if len(self._points) > 5:
-            peak_so_far = self._start
+        # ── Max drawdown watermark ──
+        if len(all_bals) > 5:
+            peak_v = self._start
             max_dd = 0.0
-            for v in self._points:
-                if v > peak_so_far:
-                    peak_so_far = v
-                dd = (peak_so_far - v) / peak_so_far * 100 if peak_so_far > 0 else 0
+            for v in all_bals:
+                if v > peak_v:
+                    peak_v = v
+                dd = (peak_v - v) / peak_v * 100 if peak_v > 0 else 0
                 if dd > max_dd:
                     max_dd = dd
-            c.create_text(pl, H - pb + 14, text=f"MaxDD {max_dd:.1f}%",
-                          anchor="w",
+            c.create_text(pl, H - pb + 6, text=f"MaxDD {max_dd:.1f}%",
+                          anchor="nw",
                           fill=_t("RED") if max_dd > 20 else _t("MUTED"),
                           font=FONT_TINY)
 
+        # ── Hint when no visible data ──
+        if len(vis) < 2 and len(self._data) >= 2:
+            c.create_text(pl + cw // 2, pt + ch // 2,
+                          text="No data in visible range\nright-click to reset view",
+                          fill=_t("MUTED"), font=FONT_LABEL, anchor="center",
+                          justify="center")
+
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  MAIN APPLICATION
+#  POSITION MANAGER
 # ─────────────────────────────────────────────────────────────────────────────
+
+PM_COLS  = ["#",  "SYMBOL", "DIR", "ENTRY",  "CURR",  "SL",    "TP1",   "LOTS", "UNREAL P&L", "DURATION", "STATUS"]
+PM_WIDTHS= [28,    72,       50,    80,        80,      80,       80,     52,      105,           88,         70]
+PM_ROW_H = 24
+
+
+class PositionManager(tk.Frame):
+    """
+    Shows open (and recently closed) positions.
+
+    Backtest mode  — fed by _add_bt_position() / _close_bt_position() from
+                     _process_result; no MT5 calls.
+    Live mode      — background poller hits MT5 every LIVE_POLL_S seconds and
+                     refreshes the table.  A ✕ close button on each row sends
+                     a market-close order.
+
+    Columns:
+      #  SYMBOL  DIR  ENTRY  CURR  SL  TP1  LOTS  UNREAL P&L  DURATION  STATUS
+    """
+
+    LIVE_POLL_S  = 3
+    MAX_CLOSED   = 50   # keep last N closed positions in the table
+
+    def __init__(self, parent: tk.Widget, **kwargs):
+        super().__init__(parent, bg=_t("BG"), **kwargs)
+        _tag(self, "bg")
+
+        # ── Toolbar ──────────────────────────────────────────────────────────
+        toolbar = tk.Frame(self, bg=_t("BG3"), height=32)
+        _tag(toolbar, "canvas_bg3")
+        toolbar.pack(fill="x")
+        toolbar.pack_propagate(False)
+
+        self._mode_lbl = tk.Label(toolbar, text="BACKTEST", bg=_t("BG3"),
+                                  fg=_t("MUTED"), font=("Courier New", 8, "bold"),
+                                  padx=10)
+        _tag(self._mode_lbl, "canvas_bg3", "muted")
+        self._mode_lbl.pack(side="left", pady=6)
+
+        self._summary_lbl = tk.Label(toolbar, text="No positions", bg=_t("BG3"),
+                                     fg=_t("TEXT2"), font=FONT_TINY, padx=10)
+        _tag(self._summary_lbl, "canvas_bg3", "text2")
+        self._summary_lbl.pack(side="left")
+
+        clear_btn = tk.Button(toolbar, text="CLEAR CLOSED", bg=_t("BG3"),
+                              fg=_t("MUTED"), font=FONT_TINY, relief="flat",
+                              cursor="hand2", padx=8,
+                              command=self._clear_closed)
+        _tag(clear_btn, "btn_normal")
+        clear_btn.pack(side="right", padx=6, pady=4)
+
+        # ── Header ───────────────────────────────────────────────────────────
+        hdr = tk.Canvas(self, bg=_t("BG3"), height=26, highlightthickness=0)
+        _tag(hdr, "canvas_bg3")
+        hdr.pack(fill="x")
+        self._hdr = hdr
+        self._draw_header()
+
+        sep = tk.Frame(self, bg=_t("BORDER"), height=1)
+        _tag(sep, "border_line")
+        sep.pack(fill="x")
+
+        # ── Body canvas with scrollbar ────────────────────────────────────────
+        body = tk.Frame(self, bg=_t("BG"))
+        _tag(body, "bg")
+        body.pack(fill="both", expand=True)
+
+        self._cv = tk.Canvas(body, bg=_t("BG"), highlightthickness=0)
+        _tag(self._cv, "canvas_w")
+        self._sb = tk.Scrollbar(body, orient="vertical", command=self._cv.yview)
+        _tag(self._sb, "scrollbar")
+        self._cv.configure(yscrollcommand=self._sb.set)
+        self._cv.pack(side="left", fill="both", expand=True)
+        self._sb.pack(side="right", fill="y")
+
+        self._cv.bind("<Configure>",  lambda e: self._redraw())
+        self._cv.bind("<MouseWheel>", self._mouse_wheel)
+        self._cv.bind("<Button-4>",   self._mouse_wheel)
+        self._cv.bind("<Button-5>",   self._mouse_wheel)
+        self._cv.bind("<Button-1>",   self._on_click)
+
+        # ── State ─────────────────────────────────────────────────────────────
+        # Each position dict:
+        #   id, symbol, direction, entry, sl, tp1, tp2, tp3, lots,
+        #   open_time, status ("OPEN"|"CLOSED"|"SL HIT"|"TP HIT"),
+        #   close_price, close_time, source ("live"|"backtest")
+        self._positions: List[dict]    = []
+        self._live_mode: bool          = False
+        self._config                   = None   # set by parent before live poll
+        self._poll_after               = None
+        self._next_id                  = 1
+        self._pending_redraw: bool     = False
+
+    # ── Public API ─────────────────────────────────────────────────────────────
+
+    def set_mode(self, live: bool, config=None):
+        self._live_mode = live
+        self._config    = config
+        self._mode_lbl.config(text="LIVE  MT5" if live else "BACKTEST")
+        if live:
+            self._start_live_poll()
+        else:
+            self._stop_live_poll()
+
+    def reset(self):
+        self._positions.clear()
+        self._next_id = 1
+        self._schedule_redraw()
+        self._update_summary()
+
+    def add_bt_position(self, r: dict):
+        """Called from _process_result for each BUY/SELL signal in backtest."""
+        if r.get("signal") not in ("BUY", "SELL"):
+            return
+        pos = {
+            "id":          self._next_id,
+            "symbol":      r.get("symbol", "XAUUSD"),
+            "direction":   r["signal"],
+            "entry":       r.get("entry") or 0.0,
+            "current":     r.get("entry") or 0.0,
+            "sl":          r.get("stop_loss") or 0.0,
+            "tp1":         r.get("tp1") or 0.0,
+            "lots":        r.get("lot_size") or 0.0,
+            "open_time":   r.get("time"),
+            "status":      "OPEN",
+            "close_price": None,
+            "close_time":  None,
+            "source":      "backtest",
+            "pnl_pts":     None,
+        }
+        self._next_id += 1
+        # If trail_exit already populated (completed trade), mark closed
+        if r.get("trail_exit") is not None:
+            pos["status"]      = "CLOSED"
+            pos["close_price"] = r["trail_exit"]
+            pos["close_time"]  = r.get("time")
+            pos["current"]     = r["trail_exit"]
+            pos["pnl_pts"]     = r.get("trail_pnl_pts")
+        self._positions.append(pos)
+        # Cull oldest closed if over limit
+        closed = [p for p in self._positions if p["status"] != "OPEN"]
+        if len(closed) > self.MAX_CLOSED:
+            oldest = closed[0]
+            self._positions.remove(oldest)
+        self._schedule_redraw()
+        self._update_summary()
+
+    def recolour(self):
+        self._hdr.configure(bg=_t("BG3"))
+        self._draw_header()
+        self._cv.configure(bg=_t("BG"))
+        self._redraw()
+
+    # ── Live polling ──────────────────────────────────────────────────────────
+
+    def _start_live_poll(self):
+        self._stop_live_poll()
+        self._live_poll()
+
+    def _stop_live_poll(self):
+        if self._poll_after is not None:
+            try:
+                self.after_cancel(self._poll_after)
+            except Exception:
+                pass
+            self._poll_after = None
+
+    def _fetch_mt5_positions(self):
+        """Fetch open positions from MT5 and refresh table (no scheduling)."""
+        try:
+            import MetaTrader5 as mt5
+            raw = mt5.positions_get()
+            if raw is None:
+                raw = []
+            magic = getattr(self._config, "MAGIC", 0) if self._config else 0
+            tick_map = {}
+            for p in raw:
+                tick_map.setdefault(p.symbol, mt5.symbol_info_tick(p.symbol))
+
+            live_ids = set()
+            for p in raw:
+                if magic and p.magic != magic:
+                    continue
+                live_ids.add(p.ticket)
+                tick     = tick_map.get(p.symbol)
+                curr     = (tick.bid if p.type == 0 else tick.ask) if tick else p.price_open
+                unreal   = p.profit
+                duration = _fmt_duration(
+                    datetime.now(UTC_TZ) -
+                    datetime.fromtimestamp(p.time, tz=UTC_TZ)
+                )
+                direction = "BUY" if p.type == 0 else "SELL"
+                existing  = next((x for x in self._positions
+                                  if x.get("ticket") == p.ticket), None)
+                if existing:
+                    existing["current"]  = curr
+                    existing["unreal"]   = unreal
+                    existing["duration"] = duration
+                    existing["status"]   = "OPEN"
+                else:
+                    self._positions.append({
+                        "id":        p.ticket,
+                        "ticket":    p.ticket,
+                        "symbol":    p.symbol,
+                        "direction": direction,
+                        "entry":     p.price_open,
+                        "current":   curr,
+                        "sl":        p.sl,
+                        "tp1":       p.tp,
+                        "lots":      p.volume,
+                        "open_time": datetime.fromtimestamp(p.time, tz=NAIROBI_TZ),
+                        "status":    "OPEN",
+                        "close_price": None,
+                        "close_time":  None,
+                        "source":    "live",
+                        "unreal":    unreal,
+                        "duration":  duration,
+                        "pnl_pts":   None,
+                    })
+
+            # Mark positions no longer in MT5 as closed
+            for pos in self._positions:
+                if pos.get("source") == "live" and pos.get("status") == "OPEN":
+                    if pos.get("ticket") not in live_ids:
+                        pos["status"] = "CLOSED"
+                        pos["close_time"] = datetime.now(NAIROBI_TZ)
+
+            self._schedule_redraw()
+            self._update_summary()
+        except Exception:
+            pass
+
+    def _live_poll(self):
+        """Scheduled poller — fetches MT5 data then re-queues itself."""
+        self._fetch_mt5_positions()
+        self._poll_after = self.after(self.LIVE_POLL_S * 1000, self._live_poll)
+
+    def _close_position(self, ticket: int):
+        """Send a market close order for the given ticket."""
+        try:
+            import MetaTrader5 as mt5
+            pos = mt5.positions_get(ticket=ticket)
+            if not pos:
+                return
+            p    = pos[0]
+            sym  = p.symbol
+            info = mt5.symbol_info(sym)
+            tick = mt5.symbol_info_tick(sym)
+            if not info or not tick:
+                return
+            close_type  = mt5.ORDER_TYPE_SELL if p.type == 0 else mt5.ORDER_TYPE_BUY
+            close_price = tick.bid            if p.type == 0 else tick.ask
+            req = {
+                "action":       mt5.TRADE_ACTION_DEAL,
+                "symbol":       sym,
+                "volume":       p.volume,
+                "type":         close_type,
+                "price":        close_price,
+                "position":     ticket,          # <-- links order to the open position
+                "deviation":    20,
+                "magic":        p.magic,
+                "comment":      "QUANTER_CLOSE",
+                "type_time":    mt5.ORDER_TIME_GTC,
+                "type_filling": mt5.ORDER_FILLING_IOC,
+            }
+            result = mt5.order_send(req)
+            if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+                # Immediately mark closed in the local table; poller will confirm
+                for pos_d in self._positions:
+                    if pos_d.get("ticket") == ticket:
+                        pos_d["status"]      = "CLOSED"
+                        pos_d["close_time"]  = datetime.now(NAIROBI_TZ)
+                        pos_d["close_price"] = close_price
+                self._schedule_redraw()
+                self._update_summary()
+        except Exception:
+            pass
+
+    # ── Interaction ───────────────────────────────────────────────────────────
+
+    def _on_click(self, event):
+        if not self._live_mode:
+            return
+        W        = self._cv.winfo_width()
+        yview    = self._cv.yview()
+        n        = len(self._positions)
+        total_h  = n * PM_ROW_H
+        top_px   = int(yview[0] * total_h)
+        click_y  = event.y + top_px
+        row_idx  = click_y // PM_ROW_H
+        if row_idx >= n:
+            return
+        pos = list(reversed(self._positions))[row_idx]   # newest first
+        if pos.get("status") != "OPEN" or pos.get("source") != "live":
+            return
+        # Close button hit zone: last 30px of row
+        if event.x >= W - 34:
+            self._close_position(pos["ticket"])
+
+    def _mouse_wheel(self, event):
+        delta = -1 if (event.num == 5 or event.delta < 0) else 1
+        self._cv.yview_scroll(-delta, "units")
+        self._redraw()
+
+    def _clear_closed(self):
+        self._positions = [p for p in self._positions if p.get("status") == "OPEN"]
+        self._schedule_redraw()
+        self._update_summary()
+
+    # ── Drawing ───────────────────────────────────────────────────────────────
+
+    def _draw_header(self):
+        self._hdr.delete("all")
+        x = 4
+        for head, w in zip(PM_COLS, PM_WIDTHS):
+            self._hdr.create_text(x + 4, 13, text=head, anchor="w",
+                                  fill=_t("MUTED"),
+                                  font=("Courier New", 8, "bold"))
+            x += w
+        # Close column header (live only)
+        self._hdr.create_text(x + 4, 13, text="CLOSE", anchor="w",
+                              fill=_t("MUTED"), font=("Courier New", 8, "bold"))
+
+    def _schedule_redraw(self):
+        if not self._pending_redraw:
+            self._pending_redraw = True
+            self.after(30, self._do_redraw)
+
+    def _do_redraw(self):
+        self._pending_redraw = False
+        self._redraw()
+
+    def _redraw(self):
+        c = self._cv
+        c.delete("all")
+        W = max(c.winfo_width(), 10)
+        H = max(c.winfo_height(), 10)
+
+        rows = list(reversed(self._positions))   # newest first
+        n    = len(rows)
+        if n == 0:
+            c.create_text(W // 2, H // 2,
+                          text="No positions yet",
+                          fill=_t("MUTED"), font=FONT_LABEL, anchor="center")
+            c.configure(scrollregion=(0, 0, W, H))
+            return
+
+        total_h = n * PM_ROW_H
+        c.configure(scrollregion=(0, 0, W, max(total_h, H)))
+        yview  = c.yview()
+        top_px = int(yview[0] * total_h)
+        bot_px = int(yview[1] * total_h)
+        first  = max(0, top_px // PM_ROW_H)
+        last   = min(n - 1, bot_px // PM_ROW_H + 1)
+
+        for idx in range(first, last + 1):
+            pos  = rows[idx]
+            y0   = idx * PM_ROW_H - top_px
+            y_c  = y0 + PM_ROW_H // 2
+
+            status  = pos.get("status", "OPEN")
+            is_open = (status == "OPEN")
+
+            row_bg = _t("BG2") if idx % 2 == 0 else _t("BG")
+            c.create_rectangle(0, y0, W, y0 + PM_ROW_H, fill=row_bg, outline="")
+
+            # Colour-code open/closed rows
+            if not is_open:
+                pnl_pts = pos.get("pnl_pts") or (pos.get("unreal") or 0)
+                row_tint = _t("BG2")   # neutral for closed
+            else:
+                unreal  = pos.get("unreal", 0) or 0
+                row_tint = row_bg
+
+            direction = pos.get("direction", "")
+            dir_col   = _t("GREEN") if direction == "BUY" else _t("RED")
+
+            entry   = pos.get("entry",   0.0) or 0.0
+            current = pos.get("current", entry) or entry
+            sl      = pos.get("sl",      0.0) or 0.0
+            tp1     = pos.get("tp1",     0.0) or 0.0
+            lots    = pos.get("lots",    0.0) or 0.0
+
+            # Unrealised P&L display
+            if is_open:
+                unreal = pos.get("unreal")
+                if unreal is not None:
+                    unreal_str = f"${unreal:+,.2f}"
+                    unreal_col = _t("GREEN") if unreal >= 0 else _t("RED")
+                else:
+                    # Rough estimate: (current - entry) × 1 unit for backtest
+                    diff = current - entry
+                    if direction == "SELL":
+                        diff = -diff
+                    unreal_str = f"~{diff:+.2f}pt"
+                    unreal_col = _t("GREEN") if diff >= 0 else _t("RED")
+            else:
+                pnl_pts = pos.get("pnl_pts")
+                close_p = pos.get("close_price")
+                if pnl_pts is not None:
+                    unreal_str = f"{pnl_pts:+.1f}pt"
+                    unreal_col = _t("GREEN") if pnl_pts >= 0 else _t("RED")
+                elif close_p is not None:
+                    diff = (close_p - entry) if direction == "BUY" else (entry - close_p)
+                    unreal_str = f"{diff:+.2f}pt"
+                    unreal_col = _t("GREEN") if diff >= 0 else _t("RED")
+                else:
+                    unreal_str, unreal_col = "—", _t("MUTED")
+
+            # Duration
+            open_time = pos.get("open_time")
+            if is_open and open_time:
+                try:
+                    ot = open_time if isinstance(open_time, datetime) else \
+                         open_time.to_pydatetime()
+                    if ot.tzinfo is None:
+                        ot = ot.replace(tzinfo=UTC_TZ)
+                    dur_str = _fmt_duration(datetime.now(UTC_TZ) - ot)
+                except Exception:
+                    dur_str = pos.get("duration", "—")
+            else:
+                dur_str = pos.get("duration", "—")
+
+            # Status colour
+            sc_map = {
+                "OPEN":    _t("ACCENT"),
+                "CLOSED":  _t("MUTED"),
+                "SL HIT":  _t("RED"),
+                "TP HIT":  _t("GREEN"),
+            }
+            status_col = sc_map.get(status, _t("MUTED"))
+
+            def _f(v, d=3):
+                try: return f"{float(v):.{d}f}"
+                except: return "—"
+
+            cells = [
+                (str(pos.get("id", "?")),        _t("TEXT2")),
+                (str(pos.get("symbol", "—")),     _t("TEXT")),
+                (direction,                        dir_col),
+                (_f(entry),                        _t("TEXT")),
+                (_f(current),                      dir_col if is_open else _t("MUTED")),
+                (_f(sl),                           _t("RED")),
+                (_f(tp1),                          _t("GREEN")),
+                (_f(lots, 2),                      _t("ACCENT")),
+                (unreal_str,                       unreal_col),
+                (dur_str,                          _t("TEXT2")),
+                (status,                           status_col),
+            ]
+
+            x = 4
+            for (text, col), w in zip(cells, PM_WIDTHS):
+                c.create_text(x + 4, y_c, text=str(text)[:14],
+                              anchor="w", fill=col, font=FONT_SMALL)
+                x += w
+
+            # Live close button
+            if self._live_mode and is_open and pos.get("source") == "live":
+                btn_x = W - 32
+                btn_y = y0 + 4
+                c.create_rectangle(btn_x, btn_y, btn_x + 26, y0 + PM_ROW_H - 4,
+                                   fill=_t("RED"), outline="")
+                c.create_text(btn_x + 13, y_c, text="✕",
+                              fill=_t("BG"), font=("Courier New", 9, "bold"),
+                              anchor="center")
+
+            # Open row accent bar on left edge
+            if is_open:
+                c.create_rectangle(0, y0 + 2, 3, y0 + PM_ROW_H - 2,
+                                   fill=dir_col, outline="")
+
+    def _update_summary(self):
+        open_   = sum(1 for p in self._positions if p.get("status") == "OPEN")
+        closed_ = sum(1 for p in self._positions if p.get("status") != "OPEN")
+        self._summary_lbl.config(
+            text=f"Open: {open_}   Closed: {closed_}   Total: {len(self._positions)}"
+        )
+
+
+def _fmt_duration(td) -> str:
+    """Format a timedelta as '2d 3h', '45m', '30s' etc."""
+    try:
+        total_s = int(td.total_seconds())
+        if total_s < 0:
+            return "—"
+        d, rem  = divmod(total_s, 86400)
+        h, rem  = divmod(rem, 3600)
+        m, s    = divmod(rem, 60)
+        if d:
+            return f"{d}d {h}h"
+        if h:
+            return f"{h}h {m}m"
+        if m:
+            return f"{m}m"
+        return f"{s}s"
+    except Exception:
+        return "—"
 
 class QuanterApp(tk.Tk):
     def __init__(self):
@@ -769,6 +1536,7 @@ class QuanterApp(tk.Tk):
         _recolour_tree(self)
         self._feed.recolour()
         self._equity_chart.recolour()
+        self._pos_manager.recolour()
         for rb in self._theme_radios:
             try:
                 rb.configure(bg=_t("BG"), fg=_t("TEXT2"), selectcolor=_t("BG3"),
@@ -944,7 +1712,48 @@ class QuanterApp(tk.Tk):
                              selectcolor=_t("BG3"), activebackground=_t("BG2"),
                              activeforeground=_t("ACCENT"), font=FONT_LABEL)
         _tag(chk, "check_w")
-        chk.pack(anchor="w", padx=12, pady=4)
+        chk.pack(anchor="w", padx=12, pady=(6, 2))
+
+        # ── Session filter toggle ─────────────────────────────────────────────
+        # ON  = only trade Mon–Fri 06:00–22:00 UTC (recommended)
+        # OFF = trade 24/7 (weekend gaps, overnight risk — use with caution)
+        self._session_filter_on = tk.BooleanVar(value=True)
+
+        sf_row = tk.Frame(sec_exec, bg=_t("BG2"))
+        _tag(sf_row, "bg2")
+        sf_row.pack(fill="x", padx=10, pady=(2, 6))
+
+        sf_lbl = tk.Label(sf_row, text="Session filter:", bg=_t("BG2"),
+                          fg=_t("TEXT2"), font=FONT_LABEL)
+        _tag(sf_lbl, "bg2", "text2")
+        sf_lbl.pack(side="left")
+
+        self._sf_status_lbl = tk.Label(
+            sf_row, text="ON", bg=_t("BG2"),
+            fg=_t("GREEN"), font=("Courier New", 9, "bold"), width=4
+        )
+        _tag(self._sf_status_lbl, "bg2")
+        self._sf_status_lbl.pack(side="left", padx=(6, 2))
+
+        self._sf_btn = tk.Button(
+            sf_row,
+            text="DAYTIME ONLY",
+            bg=_t("GREEN"), fg=_t("BG"),
+            font=("Courier New", 8, "bold"),
+            relief="flat", padx=8, pady=3,
+            cursor="hand2", bd=0,
+            command=self._toggle_session_filter,
+        )
+        _tag(self._sf_btn, "btn_normal")
+        self._sf_btn.pack(side="left", padx=(0, 4))
+
+        sf_hint = tk.Label(
+            sf_row,
+            text="Mon–Fri 06–22 UTC",
+            bg=_t("BG2"), fg=_t("MUTED"), font=FONT_TINY,
+        )
+        _tag(sf_hint, "bg2", "muted")
+        sf_hint.pack(side="left")
 
         # ── DATA SOURCE ───────────────────────────────────────────────────────
         sec_data, _ = accordion("DATA  SOURCE", expanded=True)
@@ -1052,9 +1861,56 @@ class QuanterApp(tk.Tk):
             return self._bal_entry
         labeled_row(sec_sim, "Bal $:", bal_factory)
 
-        self._lev_var = tk.StringVar(value="1:100")
-        labeled_row(sec_sim, "Leverage:", lambda r: _optmenu(r, self._lev_var,
-                    ["1:50", "1:100", "1:200", "1:500", "1:1000"]))
+        # Pepperstone leverage options per asset class:
+        #   Forex majors (EURUSD, USDJPY, GBPUSD) → up to 1:500 (ASIC/FSCA)
+        #   Metals / commodities (XAUUSD)          → up to 1:200
+        #   Crypto CFDs (BTCUSD)                   → up to 1:10
+        _PEPPER_LEV = {
+            "XAUUSD": ["1:10", "1:20", "1:50", "1:100", "1:200"],
+            "BTCUSD": ["1:2",  "1:5",  "1:10"],
+            "EURUSD": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:500"],
+            "USDJPY": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:500"],
+            "GBPUSD": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:500"],
+        }
+        _PEPPER_LEV_DEFAULT = {
+            "XAUUSD": "1:100",
+            "BTCUSD": "1:5",
+            "EURUSD": "1:100",
+            "USDJPY": "1:100",
+            "GBPUSD": "1:100",
+        }
+
+        self._lev_var  = tk.StringVar(value="1:100")
+        self._lev_menu = None   # reference kept so we can rebuild choices
+
+        def _rebuild_lev_menu(sym: str):
+            choices = _PEPPER_LEV.get(sym, _PEPPER_LEV["XAUUSD"])
+            default = _PEPPER_LEV_DEFAULT.get(sym, "1:100")
+            self._lev_var.set(default)
+            if self._lev_menu is not None:
+                menu = self._lev_menu["menu"]
+                menu.delete(0, "end")
+                for c in choices:
+                    menu.add_command(label=c,
+                                     command=lambda v=c: self._lev_var.set(v))
+
+        self._rebuild_lev_menu = _rebuild_lev_menu   # expose for _switch_symbol
+
+        def _lev_factory(r):
+            init_sym     = self._symbol_var.get()
+            init_choices = _PEPPER_LEV.get(init_sym, _PEPPER_LEV["XAUUSD"])
+            om = _optmenu(r, self._lev_var, init_choices)
+            self._lev_menu = om
+            return om
+
+        lev_row = labeled_row(sec_sim, "Leverage:", _lev_factory)
+
+        # Note label explaining Pepperstone caps
+        lev_note = tk.Label(sec_sim,
+                            text="  Pepperstone: metals 1:200 · forex 1:500 · crypto 1:10",
+                            bg=_t("BG2"), fg=_t("MUTED"), font=FONT_TINY, anchor="w")
+        _tag(lev_note, "bg2", "muted")
+        lev_note.pack(fill="x", padx=10, pady=(0, 2))
 
         self._tp_var = tk.StringVar(value="Trail")
         labeled_row(sec_sim, "TP target:", lambda r: _optmenu(r, self._tp_var,
@@ -1321,10 +2177,12 @@ class QuanterApp(tk.Tk):
         _tag(content, "bg")
         content.pack(fill="both", expand=True)
 
-        self._feed_panel  = tk.Frame(content, bg=_t("BG"))
+        self._feed_panel     = tk.Frame(content, bg=_t("BG"))
         _tag(self._feed_panel, "bg")
-        self._chart_panel = tk.Frame(content, bg=_t("BG"))
+        self._chart_panel    = tk.Frame(content, bg=_t("BG"))
         _tag(self._chart_panel, "bg")
+        self._position_panel = tk.Frame(content, bg=_t("BG"))
+        _tag(self._position_panel, "bg")
 
         self._feed = VirtualFeed(self._feed_panel)
         self._feed.pack(fill="both", expand=True)
@@ -1332,17 +2190,41 @@ class QuanterApp(tk.Tk):
         self._equity_chart = EquityChart(self._chart_panel)
         self._equity_chart.pack(fill="both", expand=True)
 
-        def switch(tab, btn_a, btn_b):
-            if tab == "feed":
-                self._chart_panel.pack_forget()
-                self._feed_panel.pack(fill="both", expand=True)
-                btn_a.config(fg=_t("ACCENT"), bg=_t("BORDER"))
-                btn_b.config(fg=_t("TEXT2"),  bg=_t("BG3"))
-            else:
-                self._feed_panel.pack_forget()
-                self._chart_panel.pack(fill="both", expand=True)
-                btn_b.config(fg=_t("ACCENT"), bg=_t("BORDER"))
-                btn_a.config(fg=_t("TEXT2"),  bg=_t("BG3"))
+        self._pos_manager = PositionManager(self._position_panel)
+        self._pos_manager.pack(fill="both", expand=True)
+
+        # ── Live MT5 account stats bar (shown only in POSITIONS tab) ──────────
+        self._acct_bar = tk.Frame(self._position_panel, bg=_t("BG3"), height=32)
+        _tag(self._acct_bar, "canvas_bg3")
+        self._acct_bar.pack(fill="x", side="bottom")
+        self._acct_bar.pack_propagate(False)
+
+        self._v_live_bal    = tk.StringVar(value="Balance: —")
+        self._v_live_equity = tk.StringVar(value="Equity: —")
+        self._v_live_margin = tk.StringVar(value="Margin: —")
+        self._v_live_pnl    = tk.StringVar(value="Float P&L: —")
+        for var, col in [
+            (self._v_live_bal,    "TEXT"),
+            (self._v_live_equity, "ACCENT"),
+            (self._v_live_pnl,    "GREEN"),
+            (self._v_live_margin, "TEXT2"),
+        ]:
+            lbl = tk.Label(self._acct_bar, textvariable=var,
+                           bg=_t("BG3"), fg=_t(col),
+                           font=("Courier New", 8, "bold"), padx=12)
+            _tag(lbl, "canvas_bg3")
+            lbl.pack(side="left", pady=6)
+
+        all_panels   = [self._feed_panel, self._chart_panel, self._position_panel]
+        all_btns: list = []
+
+        def switch(target_panel, active_btn):
+            for p in all_panels:
+                p.pack_forget()
+            target_panel.pack(fill="both", expand=True)
+            for b in all_btns:
+                b.config(fg=_t("TEXT2"), bg=_t("BG3"))
+            active_btn.config(fg=_t("ACCENT"), bg=_t("BORDER"))
 
         btn_feed  = tk.Button(tab_bar, text="SIGNAL FEED",
                               font=("Courier New", 9, "bold"),
@@ -1352,12 +2234,20 @@ class QuanterApp(tk.Tk):
                               font=("Courier New", 9, "bold"),
                               bg=_t("BG3"), fg=_t("TEXT2"),
                               relief="flat", pady=5, padx=14, cursor="hand2")
-        btn_feed.config( command=lambda: switch("feed",  btn_feed, btn_chart))
-        btn_chart.config(command=lambda: switch("chart", btn_feed, btn_chart))
-        _tag(btn_feed,  "btn_normal")
-        _tag(btn_chart, "btn_normal")
-        btn_feed.pack(side="left")
-        btn_chart.pack(side="left")
+        btn_pos   = tk.Button(tab_bar, text="POSITIONS",
+                              font=("Courier New", 9, "bold"),
+                              bg=_t("BG3"), fg=_t("TEXT2"),
+                              relief="flat", pady=5, padx=14, cursor="hand2")
+
+        all_btns.extend([btn_feed, btn_chart, btn_pos])
+        btn_feed.config( command=lambda: switch(self._feed_panel,     btn_feed))
+        btn_chart.config(command=lambda: switch(self._chart_panel,    btn_chart))
+        btn_pos.config(  command=lambda: switch(self._position_panel, btn_pos))
+
+        for b in all_btns:
+            _tag(b, "btn_normal")
+            b.pack(side="left")
+
         tab_sep = tk.Frame(tab_bar, bg=_t("BORDER"), height=1)
         _tag(tab_sep, "border_line")
         tab_sep.pack(side="bottom", fill="x")
@@ -1390,8 +2280,25 @@ class QuanterApp(tk.Tk):
         self._session_lbl.config(fg=_t(col_key))
         self.after(10_000, self._tick_session)  # update every 10s (sessions don't change rapidly)
 
+    def _toggle_session_filter(self):
+        """Flip the session filter ON/OFF and repaint the button."""
+        is_on = not self._session_filter_on.get()
+        self._session_filter_on.set(is_on)
+        if is_on:
+            self._sf_btn.config(
+                text="DAYTIME ONLY",
+                bg=_t("GREEN"), fg=_t("BG"),
+            )
+            self._sf_status_lbl.config(text="ON",  fg=_t("GREEN"))
+        else:
+            self._sf_btn.config(
+                text="24 / 7",
+                bg=_t("YELLOW"), fg=_t("BG"),
+            )
+            self._sf_status_lbl.config(text="OFF", fg=_t("YELLOW"))
+
     def _switch_symbol(self, sym: str):
-        """Update the active symbol — repaint pills and subtitle."""
+        """Update the active symbol — repaint pills, subtitle, leverage menu."""
         self._symbol_var.set(sym)
         for s, btn in self._symbol_btns.items():
             active = (s == sym)
@@ -1401,6 +2308,9 @@ class QuanterApp(tk.Tk):
             )
         self._subtitle_var.set(f"{sym}  ·  ICT / SMC  ·  LIQUIDITY ENGINE")
         self.title(f"QUANTER  //  {sym} ICT·SMC")
+        # Rebuild leverage menu with Pepperstone caps for this asset class
+        if hasattr(self, "_rebuild_lev_menu"):
+            self._rebuild_lev_menu(sym)
 
     def _on_mode_change(self):
         mode = self._mode.get()
@@ -1466,11 +2376,12 @@ class QuanterApp(tk.Tk):
     def _get_config(self):
         from core.config import Config
         cfg = Config()
-        cfg.SYMBOL             = self._symbol_var.get()
-        cfg.MODE               = self._mode.get()
-        cfg.RISK_PERCENT       = float(self._risk_var.get())
-        cfg.TRAIL_DISTANCE_PTS = self._get_trail_gap()
-        cfg.TRAIL_ACTIVATE_PTS = self._get_trail_act()
+        cfg.SYMBOL                  = self._symbol_var.get()
+        cfg.MODE                    = self._mode.get()
+        cfg.RISK_PERCENT            = float(self._risk_var.get())
+        cfg.TRAIL_DISTANCE_PTS      = self._get_trail_gap()
+        cfg.TRAIL_ACTIVATE_PTS      = self._get_trail_act()
+        cfg.SESSION_FILTER_ENABLED  = self._session_filter_on.get()
         return cfg
 
     def _set_status(self, text: str, color: str = ""):
@@ -1504,6 +2415,7 @@ class QuanterApp(tk.Tk):
         self._last_day_checked = None
         self._feed.clear()
         self._equity_chart.reset(start)
+        self._pos_manager.reset()
         self._v_cycles.set("0")
         self._v_trades.set("0")
         self._v_wr.set("—")
@@ -1599,7 +2511,17 @@ class QuanterApp(tk.Tk):
             pnl = self._calc_pnl(r)
             if pnl is not None:
                 self._sim_balance += pnl
-                self._equity_chart.push(self._sim_balance)
+                ts_raw = r.get("time")
+                if isinstance(ts_raw, datetime):
+                    ts_push = ts_raw
+                elif isinstance(ts_raw, str):
+                    try:
+                        ts_push = datetime.fromisoformat(ts_raw).replace(tzinfo=NAIROBI_TZ)
+                    except Exception:
+                        ts_push = None
+                else:
+                    ts_push = None
+                self._equity_chart.push(self._sim_balance, ts_push)
                 if pnl > 0:
                     self._wins += 1
                 else:
@@ -1610,6 +2532,22 @@ class QuanterApp(tk.Tk):
                 self._v_loss.set(str(self._losses))
                 self._update_pnl_display()
                 self._update_funded_gauges(result_time=r.get("time"))
+
+                # ── Feed backtest trade into PositionManager ──────────────────
+                won = pnl > 0
+                self._pos_manager.add_bt_position({
+                    "symbol":      "XAUUSD",
+                    "direction":   "BUY" if sig == "BUY" else "SELL",
+                    "entry":       r.get("entry"),
+                    "sl":         r.get("stop_loss"),
+                    "tp1":        r.get("tp1"),
+                    "tp2":        r.get("tp2"),
+                    "tp3":        r.get("tp3"),
+                    "lots":       r.get("lot_size"),
+                    "open_time":  r.get("time"),
+                    "pnl":        pnl,
+                    "status":     "TP HIT" if won else "SL HIT",
+                })
 
             def fmt(key, dec=3):
                 v = r.get(key)
@@ -1660,6 +2598,49 @@ class QuanterApp(tk.Tk):
                 elif kind == "status":
                     self._set_status(msg["text"], msg.get("color", ""))
 
+                elif kind == "mt5_account":
+                    # Live MT5 account data — update stats bar in Positions tab
+                    d = msg["data"]
+                    bal    = d.get("balance",  0.0)
+                    eq     = d.get("equity",   0.0)
+                    margin = d.get("margin",   0.0)
+                    flt    = d.get("float_pnl", 0.0)
+                    self._v_live_bal.set(   f"Balance  ${bal:,.2f}")
+                    self._v_live_equity.set(f"Equity   ${eq:,.2f}")
+                    self._v_live_margin.set(f"Margin   ${margin:,.2f}")
+                    self._v_live_pnl.set(   f"Float P&L  {'+'if flt>=0 else ''}${flt:,.2f}")
+                    # Push real equity to chart
+                    self._equity_chart.push(eq, datetime.now(NAIROBI_TZ))
+                    self._v_final.set(f"${eq:,.2f}")
+
+                elif kind == "mt5_deals":
+                    # Real closed-deal stats from MT5 history — update stats panel
+                    d = msg["data"]
+                    wins   = d.get("wins",    0)
+                    losses = d.get("losses",  0)
+                    net    = d.get("net_pnl", 0.0)
+                    bal    = d.get("balance",  self._start_bal)
+                    total  = wins + losses
+                    self._wins   = wins
+                    self._losses = losses
+                    self._v_wins.set(str(wins))
+                    self._v_loss.set(str(losses))
+                    self._v_trades.set(str(total))
+                    if total > 0:
+                        self._v_wr.set(f"{wins/total*100:.0f}%")
+                    sign = "+" if net >= 0 else ""
+                    self._v_pnl.set(f"{sign}${net:,.2f}")
+                    pct = net / self._start_bal * 100 if self._start_bal else 0
+                    self._v_pct.set(f"{'+'if pct>=0 else ''}{pct:.1f}%")
+
+                elif kind == "mt5_refresh_positions":
+                    # Trigger PositionManager to pull fresh data from MT5
+                    # Call the internal fetch only — don't re-schedule the after() timer
+                    try:
+                        self._pos_manager._fetch_mt5_positions()
+                    except Exception:
+                        pass
+
                 elif kind == "done":
                     self._on_run_done()
                     break
@@ -1687,11 +2668,67 @@ class QuanterApp(tk.Tk):
         def run():
             try:
                 from system import ICTSMCSystem
+                import MetaTrader5 as mt5
                 system = ICTSMCSystem(cfg, auto_execute=autoex)
                 if not system.data_provider.connect():
                     q.put({"kind": "status", "text": "MT5 CONNECT FAILED", "color": _t("RED")})
                     return
                 q.put({"kind": "status", "text": "LIVE  SCANNING…", "color": _t("GREEN")})
+
+                # ── Activate PositionManager in live mode ─────────────────────
+                self._pos_manager.set_mode(live=True, config=cfg)
+
+                # ── MT5 account data poller (every 3 s) ───────────────────────
+                _session_start = datetime.now(timezone.utc).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+
+                def _acct_poll():
+                    while not stop.is_set():
+                        try:
+                            info = mt5.account_info()
+                            if info:
+                                positions = mt5.positions_get() or []
+                                float_pnl = sum(p.profit for p in positions)
+                                q.put({"kind": "mt5_account", "data": {
+                                    "balance":   float(info.balance),
+                                    "equity":    float(info.equity),
+                                    "margin":    float(info.margin),
+                                    "float_pnl": float(float_pnl),
+                                }})
+
+                            # Pull closed deals since session start
+                            deals = mt5.history_deals_get(
+                                _session_start,
+                                datetime.now(timezone.utc)
+                            )
+                            if deals:
+                                magic_val = cfg.MAGIC
+                                session_deals = [
+                                    d for d in deals
+                                    if d.magic == magic_val
+                                    and d.entry == mt5.DEAL_ENTRY_OUT  # closing deals only
+                                ]
+                                wins   = sum(1 for d in session_deals if d.profit > 0)
+                                losses = sum(1 for d in session_deals if d.profit <= 0)
+                                net    = sum(d.profit for d in session_deals)
+                                if session_deals:
+                                    q.put({"kind": "mt5_deals", "data": {
+                                        "wins":   wins,
+                                        "losses": losses,
+                                        "net_pnl": net,
+                                        "balance": float(info.balance) if info else 0.0,
+                                    }})
+
+                            q.put({"kind": "mt5_refresh_positions"})
+                        except Exception:
+                            pass
+                        stop.wait(3.0)
+
+                acct_thread = threading.Thread(target=_acct_poll, daemon=True,
+                                               name="MT5AccountPoller")
+                acct_thread.start()
+
                 while not stop.is_set():
                     try:
                         signal = system.run_cycle()
@@ -1713,6 +2750,9 @@ class QuanterApp(tk.Tk):
                     for _ in range(cfg.LOOP_INTERVAL * 2):
                         if stop.is_set(): break
                         time.sleep(0.5)
+
+                # ── Cleanup ───────────────────────────────────────────────────
+                self._pos_manager.set_mode(live=False)
                 system.data_provider.disconnect()
             except Exception as exc:
                 q.put({"kind": "status", "text": f"ERROR: {exc}", "color": _t("RED")})

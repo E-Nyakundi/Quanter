@@ -42,8 +42,10 @@ from typing   import Dict, List, Optional, Tuple, ClassVar
 
 import pandas as pd
 
-from core.config import Config
-from system      import ICTSMCSystem
+from core.config         import Config
+from core.session_filter import SessionFilter
+from core.pepperstone    import get_env, spread_in_price, commission_per_lot, latency_seconds
+from system              import ICTSMCSystem
 
 BACKTEST_STEP_BARS = 5   # M5 bars between simulation steps
 
@@ -387,13 +389,33 @@ class Backtester:
 
     def _run_loop(self, system, hist_provider, sim_bars: pd.DataFrame) -> List[Dict]:
         results: List[Dict] = []
+        sf = SessionFilter()
 
         for i in range(0, len(sim_bars), BACKTEST_STEP_BARS):
             bar_time             = sim_bars["time"].iloc[i]
             hist_provider._as_of = bar_time
 
+            # Convert to timezone-aware datetime for session filter
+            bar_dt = bar_time.to_pydatetime()
+            if bar_dt.tzinfo is None:
+                from datetime import timezone
+                bar_dt = bar_dt.replace(tzinfo=timezone.utc)
+
+            # ── Session gate — skip weekends and overnight bars ───────────────
+            if getattr(system.config, "SESSION_FILTER_ENABLED", True):
+                if not sf.is_tradeable(bar_dt):
+                    results.append({
+                        "time":          bar_time,
+                        "signal":        "NO TRADE",
+                        "reason":        sf.reason(bar_dt),
+                        "entry":         None, "stop_loss": None,
+                        "tp1":           None, "tp2":       None, "tp3": None,
+                        "lot_size":      None, "trail_exit": None, "trail_pnl_pts": None,
+                    })
+                    continue
+
             try:
-                signal = system.run_cycle()
+                signal = system.run_cycle(cycle_time=bar_dt)
                 result_row = {
                     "time":          bar_time,
                     "signal":        signal.signal,
@@ -504,43 +526,160 @@ class Backtester:
     # ── Trail simulation ──────────────────────────────────────────────────────
 
     def _simulate_trail(self, sim_bars, entry_bar_idx, signal):
-        POINT     = 0.01
-        trail_gap = self.config.TRAIL_DISTANCE_PTS * POINT
-        activate  = self.config.TRAIL_ACTIVATE_PTS  * POINT
-        entry     = signal.entry
-        hard_sl   = signal.stop_loss
-        direction = "bullish" if signal.signal == "BUY" else "bearish"
-        forward   = sim_bars.iloc[entry_bar_idx + 1:].reset_index(drop=True)
+        """
+        Simulate trade outcome using Pepperstone Razor account conditions:
+
+        1. Spread cost  — applied at entry (widens entry price adversely)
+        2. Commission   — round-turn commission deducted from P&L in USD
+        3. Latency      — execution delay shifts entry to a later bar's price
+        4. Session gate — trail simulation stops if bar crosses into an
+                          overnight / weekend window (forced close at that price)
+        5. Trailing SL  — same logic as before, but on adjusted prices
+
+        No swap charges applied (positions are same-session by design).
+        """
+        import random
+        from datetime import timezone
+
+        symbol    = self.config.SYMBOL
+        env       = get_env(symbol)
+        point     = self.config.symbol_param("POINT")
+
+        # ── Broker parameters ────────────────────────────────────────────────
+        spread_pts = spread_in_price(symbol, wide=False)
+        comm_usd   = commission_per_lot(symbol)
+        latency_s  = latency_seconds(symbol, spike=False)
+        # Randomly spike latency ~10% of the time (news / slippage)
+        if random.random() < 0.10:
+            latency_s = latency_seconds(symbol, spike=True)
+
+        trail_gap  = self.config.symbol_param("TRAIL_GAP_PTS")  * point
+        activate   = self.config.symbol_param("TRAIL_ACT_PTS")  * point
+        direction  = "bullish" if signal.signal == "BUY" else "bearish"
+
+        # ── Latency: skip bars matching the delay ────────────────────────────
+        # Each M5 bar = 300 seconds; latency_s is typically 0.1 s → skip 0 bars
+        # but we still adjust the entry price by the spread and latency slippage
+        latency_bars = max(0, int(latency_s / 300))
+        effective_start = entry_bar_idx + 1 + latency_bars
+
+        # ── Spread-adjusted entry ─────────────────────────────────────────────
+        # Buying: fill at ask = mid + half-spread
+        # Selling: fill at bid = mid − half-spread
+        half_spread = spread_pts / 2.0
+        raw_entry   = signal.entry
+        if direction == "bullish":
+            adj_entry = raw_entry + half_spread
+        else:
+            adj_entry = raw_entry - half_spread
+
+        hard_sl = signal.stop_loss
+        forward = sim_bars.iloc[effective_start:].reset_index(drop=True)
         if forward.empty:
             return None, None
-        peak     = entry
-        trail_sl = None
+
+        # ── Session-aware trail loop ──────────────────────────────────────────
+        sf   = SessionFilter()
+        peak = adj_entry
+        trail_sl: float = None
+
         for _, bar in forward.iterrows():
+            # Force close if bar enters a non-tradeable window (overnight/weekend)
+            bar_ts = bar["time"]
+            bar_dt = bar_ts.to_pydatetime() if hasattr(bar_ts, "to_pydatetime") else bar_ts
+            if bar_dt.tzinfo is None:
+                bar_dt = bar_dt.replace(tzinfo=timezone.utc)
+            if not sf.is_tradeable(bar_dt):
+                # Close at bar open (conservative — first available price)
+                close_price = float(bar["open"])
+                raw_pnl_pts = (
+                    (close_price - adj_entry) / point if direction == "bullish"
+                    else (adj_entry - close_price) / point
+                )
+                net_pts = self._net_pts_after_commission(
+                    raw_pnl_pts, comm_usd, signal.lot_size or env["MIN_LOT"],
+                    point, env["PIP_VALUE_USD"]
+                )
+                self.log.debug(
+                    f"  Session close at {bar_dt} | "
+                    f"price={close_price:.5f} raw_pts={raw_pnl_pts:.1f}"
+                )
+                return close_price, round(net_pts, 1)
+
             bar_high = float(bar["high"])
             bar_low  = float(bar["low"])
+
             if direction == "bullish":
                 if bar_high > peak:
                     peak = bar_high
-                if peak - entry >= activate:
+                if peak - adj_entry >= activate:
                     trail_sl = peak - trail_gap
                 if bar_low <= hard_sl:
                     exit_price = hard_sl
-                    return exit_price, round((exit_price - entry) / POINT, 1)
+                    raw_pnl_pts = (exit_price - adj_entry) / point
+                    net_pts = self._net_pts_after_commission(
+                        raw_pnl_pts, comm_usd, signal.lot_size or env["MIN_LOT"],
+                        point, env["PIP_VALUE_USD"]
+                    )
+                    return exit_price, round(net_pts, 1)
                 if trail_sl is not None and bar_low <= trail_sl:
                     exit_price = trail_sl
-                    return exit_price, round((exit_price - entry) / POINT, 1)
+                    raw_pnl_pts = (exit_price - adj_entry) / point
+                    net_pts = self._net_pts_after_commission(
+                        raw_pnl_pts, comm_usd, signal.lot_size or env["MIN_LOT"],
+                        point, env["PIP_VALUE_USD"]
+                    )
+                    return exit_price, round(net_pts, 1)
             else:
                 if bar_low < peak:
                     peak = bar_low
-                if entry - peak >= activate:
+                if adj_entry - peak >= activate:
                     trail_sl = peak + trail_gap
                 if bar_high >= hard_sl:
                     exit_price = hard_sl
-                    return exit_price, round((entry - exit_price) / POINT, 1)
+                    raw_pnl_pts = (adj_entry - exit_price) / point
+                    net_pts = self._net_pts_after_commission(
+                        raw_pnl_pts, comm_usd, signal.lot_size or env["MIN_LOT"],
+                        point, env["PIP_VALUE_USD"]
+                    )
+                    return exit_price, round(net_pts, 1)
                 if trail_sl is not None and bar_high >= trail_sl:
                     exit_price = trail_sl
-                    return exit_price, round((entry - exit_price) / POINT, 1)
+                    raw_pnl_pts = (adj_entry - exit_price) / point
+                    net_pts = self._net_pts_after_commission(
+                        raw_pnl_pts, comm_usd, signal.lot_size or env["MIN_LOT"],
+                        point, env["PIP_VALUE_USD"]
+                    )
+                    return exit_price, round(net_pts, 1)
+
+        # Never hit SL or trail — return last close
         last_close = float(forward["close"].iloc[-1])
-        if direction == "bullish":
-            return last_close, round((last_close - entry) / POINT, 1)
-        return last_close, round((entry - last_close) / POINT, 1)
+        raw_pnl_pts = (
+            (last_close - adj_entry) / point if direction == "bullish"
+            else (adj_entry - last_close) / point
+        )
+        net_pts = self._net_pts_after_commission(
+            raw_pnl_pts, comm_usd, signal.lot_size or env["MIN_LOT"],
+            point, env["PIP_VALUE_USD"]
+        )
+        return last_close, round(net_pts, 1)
+
+    def _net_pts_after_commission(
+        self,
+        raw_pnl_pts: float,
+        comm_usd:    float,
+        lot_size:    float,
+        point:       float,
+        pip_value:   float,
+    ) -> float:
+        """
+        Convert commission from USD to points and subtract from raw P&L.
+        comm_pts = commission_usd / (pip_value_per_lot × lot_size)
+        (where pip_value is in price-unit points, not 10× pip)
+        """
+        if pip_value <= 0 or lot_size <= 0:
+            return raw_pnl_pts
+        # pip_value is per standard lot; scale by actual lot_size
+        usd_per_pt  = pip_value * lot_size
+        comm_pts    = comm_usd / usd_per_pt if usd_per_pt > 0 else 0.0
+        return raw_pnl_pts - comm_pts

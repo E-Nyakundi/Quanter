@@ -122,6 +122,12 @@ class Config:
     SYMBOL              = "XAUUSD"
     MAGIC               = 202401
 
+    # ── Session filter ────────────────────────────────────────────────────────
+    # True  = only trade Mon–Fri 06:00–22:00 UTC (no weekends, no overnight)
+    # False = 24/7 (weekend gaps and overnight risk — use with caution)
+    # The GUI toggle writes to this attribute before every run.
+    SESSION_FILTER_ENABLED = True
+
     # ── Operating mode ────────────────────────────────────────────────────────
     MODE                = "swing"   # "swing" | "scalp" | "funded"
 
@@ -192,6 +198,12 @@ class Config:
     FUNDED_MAX_DAILY_DD_PCT    = 4.5
     FUNDED_MAX_ALLTIME_DD_PCT  = 9.5
     FUNDED_RISK_PERCENT        = 0.5
+
+    # ── Session filter ────────────────────────────────────────────────────────
+    # When True: no entries during weekends or outside 06:00–22:00 UTC.
+    # Toggle from the GUI EXECUTION section or set here directly.
+    # Applies to both live and backtest.
+    SESSION_FILTER_ENABLED = True
 
     # ── Trailing stop ─────────────────────────────────────────────────────────
     TRAIL_DISTANCE_PTS  = 1000

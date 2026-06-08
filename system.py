@@ -36,6 +36,7 @@ NAIROBI_TZ = timezone(timedelta(hours=3))
 from core.config   import Config
 from core.models   import TradeSignal
 from core.logging_setup import setup_logging
+from core.session_filter import SessionFilter
 
 from engine.market_structure  import MarketStructureEngine
 from engine.liquidity         import LiquidityDetector
@@ -75,18 +76,31 @@ class ICTSMCSystem:
         # Scalp pipeline
         self.scalp_engine   = ScalpEngine(config)
 
+        # Session filter (shared by live and backtest)
+        self.session_filter = SessionFilter()
+
     # ── Main cycle ────────────────────────────────────────────────────────────
 
-    def run_cycle(self) -> TradeSignal:
+    def run_cycle(self, cycle_time: datetime = None) -> TradeSignal:
         """Execute one full analysis cycle and return a TradeSignal."""
-        sep = "=" * 70
+        # Use provided time (backtest) or wall-clock (live)
+        now = cycle_time or datetime.now(NAIROBI_TZ)
+
+        sep  = "=" * 70
         mode = self.config.MODE.upper()
         self.log.info(sep)
         self.log.info(
             f"NEW SCAN CYCLE [{mode}] — "
-            f"{datetime.now(NAIROBI_TZ).strftime('%Y-%m-%d %H:%M:%S')} NBI"
+            f"{now.strftime('%Y-%m-%d %H:%M:%S')} NBI"
         )
         self.log.info(sep)
+
+        # ── Session gate (weekend + overnight) ───────────────────────────────
+        if getattr(self.config, "SESSION_FILTER_ENABLED", True):
+            if not self.session_filter.is_tradeable(now):
+                reason = self.session_filter.reason(now)
+                self.log.info(reason)
+                return TradeSignal("NO TRADE", reason)
 
         # ── Data fetch ────────────────────────────────────────────────────────
         data = self.data_provider.get_all_timeframes()
