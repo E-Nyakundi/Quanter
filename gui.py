@@ -1016,38 +1016,39 @@ class PositionManager(tk.Frame):
 
     def add_bt_position(self, r: dict):
         """Called from _process_result for each BUY/SELL signal in backtest."""
-        if r.get("signal") not in ("BUY", "SELL"):
+        direction = r.get("direction") or r.get("signal", "")
+        if direction not in ("BUY", "SELL"):
             return
+
+        entry       = r.get("entry") or 0.0
+        pnl         = r.get("pnl")               # dollar P&L from simulation
+        status      = r.get("status", "OPEN")    # "TP HIT" / "SL HIT" / "OPEN"
+        close_price = r.get("trail_exit")        # prefer trail exit if present
+
         pos = {
             "id":          self._next_id,
             "symbol":      r.get("symbol", "XAUUSD"),
-            "direction":   r["signal"],
-            "entry":       r.get("entry") or 0.0,
-            "current":     r.get("entry") or 0.0,
-            "sl":          r.get("stop_loss") or 0.0,
+            "direction":   direction,
+            "entry":       entry,
+            "current":     close_price if close_price is not None else entry,
+            "sl":          r.get("sl") or r.get("stop_loss") or 0.0,
             "tp1":         r.get("tp1") or 0.0,
-            "lots":        r.get("lot_size") or 0.0,
-            "open_time":   r.get("time"),
-            "status":      "OPEN",
-            "close_price": None,
-            "close_time":  None,
+            "lots":        r.get("lots") or r.get("lot_size") or 0.0,
+            "open_time":   r.get("open_time") or r.get("time"),
+            "status":      status,
+            "close_price": close_price,
+            "close_time":  r.get("time"),
             "source":      "backtest",
-            "pnl_pts":     None,
+            "unreal":      pnl,
+            "pnl_pts":     r.get("trail_pnl_pts"),
         }
         self._next_id += 1
-        # If trail_exit already populated (completed trade), mark closed
-        if r.get("trail_exit") is not None:
-            pos["status"]      = "CLOSED"
-            pos["close_price"] = r["trail_exit"]
-            pos["close_time"]  = r.get("time")
-            pos["current"]     = r["trail_exit"]
-            pos["pnl_pts"]     = r.get("trail_pnl_pts")
         self._positions.append(pos)
+
         # Cull oldest closed if over limit
         closed = [p for p in self._positions if p["status"] != "OPEN"]
         if len(closed) > self.MAX_CLOSED:
-            oldest = closed[0]
-            self._positions.remove(oldest)
+            self._positions.remove(closed[0])
         self._schedule_redraw()
         self._update_summary()
 
@@ -1377,9 +1378,14 @@ class PositionManager(tk.Frame):
 
     def _update_summary(self):
         open_   = sum(1 for p in self._positions if p.get("status") == "OPEN")
-        closed_ = sum(1 for p in self._positions if p.get("status") != "OPEN")
+        closed_ = [p for p in self._positions if p.get("status") != "OPEN"]
+        wins    = sum(1 for p in closed_ if p.get("status") == "TP HIT")
+        losses  = sum(1 for p in closed_ if p.get("status") == "SL HIT")
+        net_pnl = sum(p.get("unreal") or 0.0 for p in closed_ if p.get("source") == "backtest")
+        pnl_str = f"   Net ${net_pnl:+,.2f}" if net_pnl != 0.0 else ""
+        wr_str  = f"   WR {wins/(wins+losses)*100:.0f}%" if (wins + losses) > 0 else ""
         self._summary_lbl.config(
-            text=f"Open: {open_}   Closed: {closed_}   Total: {len(self._positions)}"
+            text=f"Open: {open_}   Closed: {len(closed_)}   W:{wins} L:{losses}{wr_str}{pnl_str}"
         )
 
 
