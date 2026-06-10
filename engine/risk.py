@@ -137,12 +137,18 @@ class RiskManager:
         symbol_info,
     ) -> float:
         """
-        Fixed-fractional position sizing.
+        Tiered fixed-fractional position sizing with hard dollar cap.
+
+        Risk tier:
+          balance < $500   → 0.25 % (micro-account protection)
+          balance < $2 000 → 0.50 %
+          balance >= $2 000 → config.RISK_PERCENT (default 0.75 %)
+
+        An absolute dollar cap (MAX_RISK_USD) prevents outsized risk at
+        any balance level — the effective risk is the lesser of the
+        percentage-based amount and the hard cap.
 
         lot_size = risk_amount / (sl_distance_in_points × point_value_per_lot)
-
-        Result is clamped to the broker's volume_min / volume_max and
-        rounded to the nearest volume_step increment.
 
         Args:
             account_balance: Current account equity/balance.
@@ -153,7 +159,20 @@ class RiskManager:
         Returns:
             Lot size as a float.
         """
-        risk_amount     = account_balance * (self.config.RISK_PERCENT / 100.0)
+        # ── Tiered risk percentage ─────────────────────────────────────────
+        if account_balance < 500:
+            risk_pct = 0.25
+        elif account_balance < 2_000:
+            risk_pct = 0.50
+        else:
+            risk_pct = self.config.RISK_PERCENT
+
+        pct_risk_amount = account_balance * (risk_pct / 100.0)
+
+        # ── Absolute dollar cap — never risk more than MAX_RISK_USD ───────
+        max_risk_usd    = getattr(self.config, "MAX_RISK_USD", 20.0)
+        risk_amount     = min(pct_risk_amount, max_risk_usd)
+
         sl_distance     = abs(entry - sl)
         point           = symbol_info.point
         tick_value      = symbol_info.trade_tick_value
@@ -167,16 +186,17 @@ class RiskManager:
         lot_step = symbol_info.volume_step
         lots     = round(raw_lots / lot_step) * lot_step
 
-        # Scalp mode: hard cap at SCALP_MAX_LOTS (0.01)
+        # Scalp mode: hard cap at SCALP_MAX_LOTS
         vol_max = (
             self.config.SCALP_MAX_LOTS
             if self.config.MODE == "scalp"
             else symbol_info.volume_max
         )
-        lots     = max(symbol_info.volume_min, min(lots, vol_max))
+        lots = max(symbol_info.volume_min, min(lots, vol_max))
 
         self.log.info(
             f"Lot size: {lots:.2f} | balance={account_balance:.2f}, "
-            f"risk_amount={risk_amount:.2f}, SL_dist={sl_distance:.3f}"
+            f"risk_pct={risk_pct:.2f}%, risk_amount={risk_amount:.2f} "
+            f"(cap=${max_risk_usd}), SL_dist={sl_distance:.3f}"
         )
         return lots

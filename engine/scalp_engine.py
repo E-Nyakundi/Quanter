@@ -45,12 +45,16 @@ RISK
 
 import logging
 from dataclasses import dataclass, field
+from datetime import timezone
 from typing import List, Optional, Tuple
 
 import pandas as pd
 
 from core.config import Config
 from core.models import TradeSignal
+# Phase 8.1: Import centralised session constants so changing them in
+# session_filter.py automatically propagates here.
+from core.session_filter import SCALP_HOUR_START, SCALP_HOUR_END
 
 
 # ── Sub-models ────────────────────────────────────────────────────────────────
@@ -90,32 +94,45 @@ class ScalpEngine:
 
     # ── Trend (M15, last 10 candles) ──────────────────────────────────────────
     TREND_BARS        = 10    # how many M15 bars define the micro-trend
-    TREND_MIN_SLOPE   = 0.5   # minimum price movement over TREND_BARS to call a trend
+    # TREND_MIN_SLOPE is in raw price units (slope = close[-1] - close[0] in price).
+    # XAUUSD: 1.5 price = $1.50 min move over 10 M15 bars. No unit conversion needed.
+    TREND_MIN_SLOPE   = 1.5   # minimum price movement over TREND_BARS to call a trend (was 0.5)
 
     # ── M5 BOS (Path A) ───────────────────────────────────────────────────────
     M5_SWING_LB       = 3     # pivot lookback each side
     M5_SCAN_BARS      = 80    # how far back to search for BOS
 
     # ── Pullback gate (Path A) ────────────────────────────────────────────────
+    # BOS_PULL_BUFFER in MT5 points (1 pt = 0.01 price for XAUUSD).
+    # 3.0 pts = 0.03 price units. Converted via * 0.01 (was wrongly / 10.0).
     BOS_PULL_BUFFER   = 3.0   # pts: how close to BOS level counts as "pulled back"
     PULL_LOOKBACK     = 20    # M1 bars to scan for pullback touch
 
     # ── Continuation entry (Path A, no-retrace trending markets) ─────────────
-    # If price is already CONT_EXTEND_PTS beyond the BOS level and a fresh M1
-    # micro-BOS confirms trend direction, fire a continuation entry immediately.
-    # This catches the "strong trend, no retrace" case that stalls in v4.
+    # CONT_EXTEND_PTS in MT5 points. 5.0 pts = 0.05 price units.
+    # Compared against extend_pts computed via (price_diff / 0.01). Correct.
     CONT_EXTEND_PTS   = 5.0   # pts price must be past BOS before we allow cont.
     CONT_M1_BARS      = 5     # M1 bars to look back for the micro-BOS
 
     # ── Breakout (Path B) ─────────────────────────────────────────────────────
     CONS_BARS         = 10    # M1 bars that form the consolidation
-    CONS_MAX_RANGE    = 5.0   # pts: max high-low range to call it consolidation
+    # CONS_MAX_RANGE in MT5 points. range_pts computed via (price_range / 0.01).
+    # 10 pts = 0.10 price range = $0.10 consolidation width. Tight scalp range.
+    CONS_MAX_RANGE    = 10.0  # pts: max high-low range to call it consolidation
+    # BREAKOUT_BUFFER in MT5 points. 0.5 pts = 0.005 price units.
+    # Converted via * 0.01 (was wrongly / 10.0).
     BREAKOUT_BUFFER   = 0.5   # pts: close must exceed boundary by this much
     BREAKOUT_BODY_RATIO = 0.40 # breakout candle body/range minimum
 
     # ── Shared ────────────────────────────────────────────────────────────────
+    # SL_BUFFER_PTS in MT5 points. 0.5 pts = 0.005 price units.
+    # Converted via * 0.01 (was wrongly / 10.0).
     SL_BUFFER_PTS     = 0.5   # pts beyond anchor for SL
-    MIN_AVG_RANGE     = 0.4   # pts: volatility guard (avg of last 5 M1 ranges)
+    # MIN_AVG_RANGE in MT5 points. After fix: avg_range = price_range / 0.01.
+    # FIX [UNIT-8]: Old value 0.4 with wrong *10 meant avg price range > 0.04 (nearly
+    # always true — guard was useless). Corrected to 20 pts = 0.20 price range,
+    # filtering genuinely dead M1 candles while allowing normal scalp conditions.
+    MIN_AVG_RANGE     = 20.0  # pts: volatility guard (avg of last 5 M1 ranges)
     REV_BODY_RATIO    = 0.30  # reversal candle minimum body ratio (Path A)
 
     # ── BOS cooldown (Fix 1) ──────────────────────────────────────────────────
@@ -124,7 +141,7 @@ class ScalpEngine:
     # when current price has moved BOS_EXPIRE_PTS beyond it in the trade
     # direction, meaning the structure has been used up and a fresh BOS is needed.
     BOS_COOLDOWN_PTS  = 3.0   # pts: proximity to a fired level → blocked
-    BOS_EXPIRE_PTS    = 50.0  # pts: how far price must move for the level to clear
+    BOS_EXPIRE_PTS    = 25.0  # pts: how far price must move for the level to clear (was 50.0)
 
     # ── Edge verification / lot-size compounding (Fix 3) ─────────────────────
     # Lot size only escalates from BASE_RISK_PCT to RISK_PERCENT once the live
@@ -195,6 +212,31 @@ class ScalpEngine:
         sep = "─" * 55
         self.log.info(sep)
 
+        # ── SESSION FILTER: London + NY overlap only ──────────────────────────
+        # Phase 8.1: Use centralised SCALP_HOUR_START/END from session_filter.
+        # Phase 1.2: Safely extract UTC hour whether timestamp is tz-aware or naive.
+        last_bar_time = df_m1.iloc[-1]["time"]   # pd.Timestamp
+        if hasattr(last_bar_time, "tzinfo") and last_bar_time.tzinfo is not None:
+            utc_hour = last_bar_time.astimezone(timezone.utc).hour
+        else:
+            utc_hour = last_bar_time.hour  # naive — assumed UTC (MT5 server time)
+        self.log.info(
+            f"  Session check: raw_time={last_bar_time} → UTC hour={utc_hour}"
+        )
+        # The outer session gate in system.py already handled LONDON_NY / ALL_SESSIONS
+        # / 24HR filtering.  This inner gate refines to London/NY hours specifically
+        # when the engine is running in LONDON_NY mode (the default scalp mode).
+        # When session_mode is ALL_SESSIONS or 24HR, skip this inner gate so the
+        # outer gate's decision stands.
+        session_mode = getattr(self.config, "SESSION_MODE", "LONDON_NY")
+        if session_mode == "LONDON_NY":
+            if not (SCALP_HOUR_START <= utc_hour < SCALP_HOUR_END):
+                return self._no_trade(
+                    f"SESSION: outside London/NY window "
+                    f"(UTC hour={utc_hour}, need {SCALP_HOUR_START}–{SCALP_HOUR_END - 1})"
+                )
+        self.log.info(f"  ✅ Session OK (UTC hour={utc_hour})")
+
         # ── GATE 1: M15 micro-trend (last 10 candles) ─────────────────────────
         self.log.info("SCALP GATE 1 — M15 Micro-Trend (last 10 candles)")
         trend = self._classify_m15_trend(df_m15)
@@ -241,11 +283,14 @@ class ScalpEngine:
         current_price = float(df_m1["close"].iloc[-1])
         pulled_back   = self._has_pulled_back(df_m1, bos)
 
-        # Distance price has moved past the BOS level (in points)
+        # Distance price has moved past the BOS level (in points).
+        # XAUUSD: symbol_info.point = 0.01, so 1 pt = 0.01 price units.
+        # FIX [UNIT-1]: was * 10 (assuming 1pt=0.1 price) — corrected to / 0.01 (100×).
+        _POINT = 0.01  # XAUUSD MT5 point
         if bos.direction == "bullish":
-            extend_pts = (current_price - bos.bos_level) * 10
+            extend_pts = (current_price - bos.bos_level) / _POINT
         else:
-            extend_pts = (bos.bos_level - current_price) * 10
+            extend_pts = (bos.bos_level - current_price) / _POINT
 
         in_continuation = extend_pts >= self.CONT_EXTEND_PTS
 
@@ -300,10 +345,14 @@ class ScalpEngine:
         # ── Risk ──────────────────────────────────────────────────────────────
         direction   = trend.direction
         entry_price = current_price
-        buf         = self.SL_BUFFER_PTS / 10.0
+        # FIX [UNIT-2]: SL_BUFFER_PTS / 10.0 was wrong (assumed 1pt=0.1 price).
+        # XAUUSD point=0.01, so pts→price = pts * 0.01.
+        buf         = self.SL_BUFFER_PTS * 0.01
 
-        sl = round(bos.impulse_start - buf, 3) if direction == "bullish" \
-             else round(bos.impulse_start + buf, 3)
+        # SL: placed just beyond the nearest M1 swing low/high (last 5 bars),
+        # NOT the distant BOS impulse origin which can be 40+ pts away.
+        # Falls back to BOS level - buffer if no recent swing is found.
+        sl = self._calc_tight_sl(df_m1, direction, bos.bos_level, entry_price)
 
         path_tag = "PATH-A-CONT" if (in_continuation and not pulled_back) else "PATH-A"
 
@@ -355,7 +404,9 @@ class ScalpEngine:
         rng   = high - low_
         body  = abs(close - open_)
         body_r = body / rng if rng > 0 else 0
-        buf   = self.BREAKOUT_BUFFER / 10.0
+        # FIX [UNIT-3]: BREAKOUT_BUFFER / 10.0 was wrong (assumed 1pt=0.1 price).
+        # XAUUSD point=0.01, so pts→price = pts * 0.01.
+        buf   = self.BREAKOUT_BUFFER * 0.01
 
         broke_up   = close > cons.high + buf
         broke_down = close < cons.low  - buf
@@ -389,9 +440,14 @@ class ScalpEngine:
         if not vol_ok:
             return TradeSignal("NO TRADE", f"SCALP-B: volatility {avg_range:.2f}pts too low")
 
-        buf_sl = self.SL_BUFFER_PTS / 10.0
-        sl = round(cons.low - buf_sl, 3) if direction == "bullish" \
-             else round(cons.high + buf_sl, 3)
+        # FIX [UNIT-4]: SL_BUFFER_PTS / 10.0 was wrong — corrected to * 0.01.
+        buf_sl = self.SL_BUFFER_PTS * 0.01
+        # For Path B, SL sits just beyond the consolidation boundary —
+        # this is already tight (cons range < CONS_MAX_RANGE = 5pts).
+        # Apply the same max-SL cap so a wide consolidation can't create huge risk.
+        raw_sl = round(cons.low - buf_sl, 3) if direction == "bullish" \
+                 else round(cons.high + buf_sl, 3)
+        sl = self._cap_sl(raw_sl, close, direction)
 
         self.log.info(
             f"  ✅ Path B BREAKOUT {direction.upper()} | "
@@ -495,7 +551,9 @@ class ScalpEngine:
         Uses lows for bullish (price dipped back), highs for bearish.
         """
         recent = df.iloc[-self.PULL_LOOKBACK:]
-        buf    = self.BOS_PULL_BUFFER / 10.0
+        # FIX [UNIT-5]: BOS_PULL_BUFFER / 10.0 was wrong (assumed 1pt=0.1 price).
+        # XAUUSD point=0.01, so pts→price = pts * 0.01.
+        buf    = self.BOS_PULL_BUFFER * 0.01
 
         if bos.direction == "bullish":
             return bool((recent["low"] <= bos.bos_level + buf).any())
@@ -564,7 +622,9 @@ class ScalpEngine:
         window    = df.iloc[-(n + 1):-1]
         c_high    = float(window["high"].max())
         c_low     = float(window["low"].min())
-        rng_pts   = (c_high - c_low) * 10   # XAUUSD: 0.1 price = 1 pt
+        # FIX [UNIT-6]: was * 10 (assumed 1pt=0.1 price).
+        # XAUUSD MT5 point=0.01, so price→pts = / 0.01 (= * 100).
+        rng_pts   = (c_high - c_low) / 0.01   # XAUUSD: 0.01 price = 1 pt
 
         if rng_pts > self.CONS_MAX_RANGE:
             return Consolidation(c_high, c_low, n, rng_pts, valid=False)
@@ -575,7 +635,9 @@ class ScalpEngine:
 
     def _check_volatility(self, df: pd.DataFrame) -> Tuple[bool, float]:
         recent    = df.iloc[-5:]
-        avg_range = float((recent["high"] - recent["low"]).mean()) * 10
+        # FIX [UNIT-7]: was * 10 (assumed 1pt=0.1 price).
+        # XAUUSD MT5 point=0.01, so price→pts = / 0.01 (= * 100).
+        avg_range = float((recent["high"] - recent["low"]).mean()) / 0.01
         return avg_range >= self.MIN_AVG_RANGE, round(avg_range, 3)
 
     def _build_signal(
@@ -591,16 +653,16 @@ class ScalpEngine:
         bos_level:   float = 0.0,
     ) -> TradeSignal:
         """
-        Build a TradeSignal with the new exit structure:
+        Build a TradeSignal with SL-relative exit structure:
 
-          Hard SL   : original sl (placed beyond BOS origin)
-          TP (full) : entry ± 2500 pts  (250 pips) — absolute take-profit
-          Trail gap : 500 pts           (50 pips)  — trailing distance once active
-          Trail act : 100 pts           (10 pips)  — trail activates after this profit
+          Hard SL   : original sl (placed beyond swing low/high)
+          TP (full) : entry ± max(SL_dist × 3, 20pts) — 3R target
+          TP1       : entry ± max(SL_dist × 1, 10pts) — 1R reference
+          TP2       : entry ± max(SL_dist × 2, 15pts) — 2R reference
+          Trail gap : config TRAIL_GAP_PTS (30 pts default)
+          Trail act : config TRAIL_ACT_PTS (15 pts default)
 
-        The executor applies the trailing stop client-side; TP2500 is sent as the
-        hard TP to the broker so the trade closes automatically if untended.
-        tp1 / tp2 / tp3 on the signal are intermediate reference levels for the
+        tp1 / tp2 / tp3 on the signal are reference levels for the
         GUI feed and chart — not sent to the broker.
         """
         sl_dist = abs(entry_price - sl)
@@ -610,11 +672,15 @@ class ScalpEngine:
         POINT = 0.01   # XAUUSD: 1 pt = 0.01 price units
         sign  = 1 if direction == "bullish" else -1
 
-        # Fixed targets in price units
-        tp_full = round(entry_price + sign * 2500 * POINT, 3)   # 2500 pts = 25.00
-        tp1     = round(entry_price + sign *  500 * POINT, 3)   # 500 pts reference
-        tp2     = round(entry_price + sign * 1000 * POINT, 3)   # 1000 pts reference
-        tp3     = tp_full                                         # alias for GUI
+        # SL-relative targets (3R TP, min 20 pts)
+        sl_pts  = round(abs(entry_price - sl) / POINT, 1)   # SL distance in pts
+        tp_pts  = max(sl_pts * 3.0, 20.0)                   # TP = 3R, min 20 pts
+        tp1_pts = max(sl_pts * 1.0, 10.0)                   # TP1 = 1R ref
+        tp2_pts = max(sl_pts * 2.0, 15.0)                   # TP2 = 2R ref
+        tp_full = round(entry_price + sign * tp_pts  * POINT, 3)
+        tp1     = round(entry_price + sign * tp1_pts * POINT, 3)
+        tp2     = round(entry_price + sign * tp2_pts * POINT, 3)
+        tp3     = tp_full
 
         lot_size    = self._calc_scalp_lots(balance, entry_price, sl, symbol_info)
         signal_type = "BUY" if direction == "bullish" else "SELL"
@@ -624,10 +690,12 @@ class ScalpEngine:
         if bos_level:
             self._register_fired_bos(bos_level, direction)
 
+        sl_dist_pts = round(abs(entry_price - sl) / 0.01, 1)
         self.log.info(
             f"  🟢 {signal_type} @ {entry_price:.3f} | "
-            f"SL={sl:.3f} TP={tp_full:.3f} (2500pt) | "
-            f"Trail=500pt/act=100pt | lots={lot_size} [{path}]"
+            f"SL={sl:.3f} ({sl_dist_pts}pts) TP={tp_full:.3f} ({tp_pts:.0f}pt/3R) | "
+            f"Trail={self.config.symbol_param('TRAIL_GAP_PTS')}pt/"
+            f"act={self.config.symbol_param('TRAIL_ACT_PTS')}pt | lots={lot_size} [{path}]"
         )
 
         return TradeSignal(
@@ -735,6 +803,65 @@ class ScalpEngine:
             f"risk={risk_pct}% ({risk_amount:.2f}) sl_dist={sl_distance:.4f}"
         )
         return lots
+
+    def _cap_sl(self, sl: float, entry: float, direction: str) -> float:
+        """
+        Hard cap: SL must never be more than MAX_SL_PTS away from entry.
+        If the calculated SL is further, pull it in to the cap distance.
+        MAX_SL_PTS = 15 pts (0.15 price units on XAUUSD) — ~1.5× the
+        typical M1 range, tight enough for a scalp, wide enough to avoid
+        being stopped by normal noise.
+        """
+        MAX_SL_PTS  = 15.0
+        max_dist    = MAX_SL_PTS * 0.01   # price units
+        buf         = self.SL_BUFFER_PTS  * 0.01
+        if direction == "bullish":
+            min_allowed = entry - max_dist
+            return round(max(sl, min_allowed), 3)
+        else:
+            max_allowed = entry + max_dist
+            return round(min(sl, max_allowed), 3)
+
+    def _calc_tight_sl(
+        self,
+        df_m1:     pd.DataFrame,
+        direction: str,
+        bos_level: float,
+        entry:     float,
+    ) -> float:
+        """
+        Compute a tight SL from the most recent M1 swing low/high (last 5 bars),
+        then cap it with _cap_sl so it can never be more than MAX_SL_PTS away.
+
+        Logic:
+          Bullish entry → SL below the lowest M1 low in the last 5 bars,
+                          but no further than the BOS level - buffer.
+          Bearish entry → SL above the highest M1 high in the last 5 bars,
+                          but no higher than the BOS level + buffer.
+        Falls back to BOS level ± buffer when no valid swing is found.
+        """
+        buf = self.SL_BUFFER_PTS * 0.01
+        n   = min(5, len(df_m1))
+        recent = df_m1.iloc[-n:]
+
+        if direction == "bullish":
+            swing_low = float(recent["low"].min())
+            raw_sl    = round(swing_low - buf, 3)
+            # Don't place SL below the BOS level (that's the structural floor)
+            raw_sl    = max(raw_sl, round(bos_level - buf, 3))
+        else:
+            swing_high = float(recent["high"].max())
+            raw_sl     = round(swing_high + buf, 3)
+            # Don't place SL above the BOS level (structural ceiling)
+            raw_sl     = min(raw_sl, round(bos_level + buf, 3))
+
+        capped = self._cap_sl(raw_sl, entry, direction)
+        self.log.info(
+            f"  SL calc: swing={'low' if direction=='bullish' else 'high'} "
+            f"raw_sl={raw_sl:.3f} → capped={capped:.3f} "
+            f"(max {15}pts from entry={entry:.3f})"
+        )
+        return capped
 
     def _no_trade(self, reason: str) -> TradeSignal:
         self.log.info(f"  ❌ NO TRADE — {reason}")

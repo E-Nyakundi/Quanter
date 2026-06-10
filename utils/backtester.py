@@ -43,8 +43,9 @@ from typing   import Dict, List, Optional, Tuple, ClassVar
 import pandas as pd
 
 from core.config         import Config
-from core.session_filter import SessionFilter
+from core.session_filter import SessionFilter, SESSION_LONDON_NY
 from core.pepperstone    import get_env, spread_in_price, commission_per_lot, latency_seconds
+from core.telemetry      import flush_telemetry
 from system              import ICTSMCSystem
 
 BACKTEST_STEP_BARS = 5   # M5 bars between simulation steps
@@ -388,8 +389,19 @@ class Backtester:
     # ── Shared simulation loop ────────────────────────────────────────────────
 
     def _run_loop(self, system, hist_provider, sim_bars: pd.DataFrame) -> List[Dict]:
+        """
+        Walk-forward simulation loop.
+
+        One-trade-at-a-time discipline:
+          Once a BUY or SELL signal fires, every subsequent signal is skipped
+          until that trade resolves (trail exit, SL hit, or hard TP hit in
+          _simulate_trail).  Only then does the backtester re-enter on the
+          next qualifying signal.  This matches live system behaviour exactly.
+        """
         results: List[Dict] = []
-        sf = SessionFilter()
+        session_mode = getattr(system.config, "SESSION_MODE", SESSION_LONDON_NY)
+        sf = SessionFilter(mode=session_mode)
+        in_trade: bool = False        # True while a simulated trade is open
 
         for i in range(0, len(sim_bars), BACKTEST_STEP_BARS):
             bar_time             = sim_bars["time"].iloc[i]
@@ -401,21 +413,21 @@ class Backtester:
                 from datetime import timezone
                 bar_dt = bar_dt.replace(tzinfo=timezone.utc)
 
-            # ── Session gate — skip weekends and overnight bars ───────────────
-            if getattr(system.config, "SESSION_FILTER_ENABLED", True):
-                if not sf.is_tradeable(bar_dt):
-                    results.append({
-                        "time":          bar_time,
-                        "signal":        "NO TRADE",
-                        "reason":        sf.reason(bar_dt),
-                        "entry":         None, "stop_loss": None,
-                        "tp1":           None, "tp2":       None, "tp3": None,
-                        "lot_size":      None, "trail_exit": None, "trail_pnl_pts": None,
-                    })
-                    continue
+            # ── Session gate — apply configured session mode ──────────────
+            if not sf.is_tradeable(bar_dt):
+                results.append({
+                    "time":          bar_time,
+                    "signal":        "NO TRADE",
+                    "reason":        sf.reason(bar_dt),
+                    "entry":         None, "stop_loss": None,
+                    "tp1":           None, "tp2":       None, "tp3": None,
+                    "lot_size":      None, "trail_exit": None, "trail_pnl_pts": None,
+                    "kill_gate":     "G1·SESSION",
+                })
+                continue
 
             try:
-                signal = system.run_cycle(cycle_time=bar_dt)
+                signal, telem = system.run_cycle(cycle_time=bar_dt)
                 result_row = {
                     "time":          bar_time,
                     "signal":        signal.signal,
@@ -428,18 +440,30 @@ class Backtester:
                     "lot_size":      signal.lot_size,
                     "trail_exit":    None,
                     "trail_pnl_pts": None,
+                    "kill_gate":     telem.kill_label,
                 }
 
                 if signal.signal in ("BUY", "SELL") and signal.entry and signal.stop_loss:
-                    trail_exit, trail_pts = self._simulate_trail(sim_bars, i, signal)
-                    result_row["trail_exit"]    = trail_exit
-                    result_row["trail_pnl_pts"] = trail_pts
+                    if in_trade:
+                        # Previous trade still open — skip this signal
+                        result_row["signal"] = "NO TRADE"
+                        result_row["reason"] = "IN_TRADE (one-at-a-time)"
+                        result_row["kill_gate"] = "G·IN_TRADE"
+                    else:
+                        # Enter the trade and simulate its exit
+                        in_trade = True
+                        trail_exit, trail_pts = self._simulate_trail(sim_bars, i, signal)
+                        result_row["trail_exit"]    = trail_exit
+                        result_row["trail_pnl_pts"] = trail_pts
+                        telem.attach_outcome(trail_exit, trail_pts)
+                        # Trade has resolved → allow next signal
+                        in_trade = False
 
                 results.append(result_row)
             except Exception as exc:
                 self.log.warning(f"Cycle error at {bar_time}: {exc}")
 
-        trades = sum(1 for r in results if r["signal"] != "NO TRADE")
+        trades = sum(1 for r in results if r["signal"] not in ("NO TRADE",))
         self.log.info(
             f"Backtest complete | {len(results)} cycles | "
             f"{trades} trade signals."
@@ -573,7 +597,13 @@ class Backtester:
         else:
             adj_entry = raw_entry - half_spread
 
-        hard_sl = signal.stop_loss
+        # ── Hard SL = trail gap distance from entry (GUI trailing stop IS the SL) ──
+        # The initial stop loss placed at the broker equals exactly the trailing
+        # stop distance, so trail gap and initial SL are always in sync.
+        if direction == "bullish":
+            hard_sl = adj_entry - trail_gap
+        else:
+            hard_sl = adj_entry + trail_gap
         forward = sim_bars.iloc[effective_start:].reset_index(drop=True)
         if forward.empty:
             return None, None

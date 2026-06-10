@@ -1,0 +1,30 @@
+{
+  "active_broker": "exness",
+  "brokers": {
+    "pepperstone": {
+      "terminal_path": null,
+      "symbol_suffix": "",
+      "symbol_prefix": ""
+    },
+    "exness": {
+      "terminal_path": null,
+      "symbol_suffix": "m",
+      "symbol_prefix": ""
+    },
+    "icmarkets": {
+      "terminal_path": null,
+      "symbol_suffix": "",
+      "symbol_prefix": ""
+    },
+    "xm": {
+      "terminal_path": null,
+      "symbol_suffix": "",
+      "symbol_prefix": ""
+    },
+    "custom": {
+      "terminal_path": null,
+      "symbol_suffix": "",
+      "symbol_prefix": ""
+    }
+  }
+}

@@ -37,11 +37,13 @@ import MetaTrader5 as mt5
 #  Keys explained:
 #    POINT            — smallest price move (used for SL/TP distance maths)
 #    POINT_MULTIPLIER — multiplier to convert raw (high-low) into "points"
-#                       XAUUSD: price in $, 1 pt = 0.10  → multiply by 10
+#                       XAUUSD: MT5 point=0.01, so 1pt=0.01 price → multiply by 100
 #                       EURUSD: price in pips, 1 pip = 0.0001 → multiply by 10000
 #                       USDJPY: 1 pip = 0.01  → multiply by 100
 #                       BTCUSD: 1 pt = 1.0  → multiply by 1
 #                       GBPUSD: same as EURUSD → multiply by 10000
+#    NOTE: POINT_MULTIPLIER is informational. All SL/TP/buffer runtime calcs use
+#          symbol_info.point fetched live from MT5, never this config value.
 #    MIN_RANGE_POINTS — minimum Asian range size in the instrument's "points"
 #    FVG_MIN_GAP      — minimum Fair Value Gap in price units
 #    TP_HARD_PTS      — hard ceiling TP sent to broker (in "points")
@@ -53,12 +55,12 @@ import MetaTrader5 as mt5
 SYMBOL_PARAMS = {
     "XAUUSD": {
         "POINT":            0.01,
-        "POINT_MULTIPLIER": 10,       # (high - low) * 10  = points
-        "MIN_RANGE_POINTS": 50,       # 50 pts  ≈  $5 move
+        "POINT_MULTIPLIER": 100,      # (high - low) / 0.01 = points  [FIX: was 10, wrong]
+        "MIN_RANGE_POINTS": 50,       # 50 pts  ≈  $0.50 move (50 × 0.01)
         "FVG_MIN_GAP":      5.0,      # $0.50 gap
         "TP_HARD_PTS":      2500,     # $25 ceiling TP
-        "TRAIL_GAP_PTS":    500,      # $5  trail distance
-        "TRAIL_ACT_PTS":    100,      # $1  trail activation
+        "TRAIL_GAP_PTS":    30,       # was 500 — trail gap = 30 pts ($0.30 per 0.01 lot)
+        "TRAIL_ACT_PTS":    15,       # was 100 — trail activates at 15 pts profit
         "DESCRIPTION":      "Gold / USD  (primary)",
     },
     "BTCUSD": {
@@ -122,10 +124,17 @@ class Config:
     SYMBOL              = "XAUUSD"
     MAGIC               = 202401
 
-    # ── Session filter ────────────────────────────────────────────────────────
-    # True  = only trade Mon–Fri 06:00–22:00 UTC (no weekends, no overnight)
-    # False = 24/7 (weekend gaps and overnight risk — use with caution)
-    # The GUI toggle writes to this attribute before every run.
+    # ── Session mode ──────────────────────────────────────────────────────────
+    # Controls which trading hours are allowed — applies to ALL 3 modes.
+    # Values (from core.session_filter):
+    #   "LONDON_NY"    — London/NY overlap only: 12:00–21:00 UTC (default)
+    #   "ALL_SESSIONS" — All major sessions: Mon–Fri 06:00–22:00 UTC
+    #   "24HR"         — Full forex week (no time filter, weekends still blocked)
+    # The GUI session button cycles through these 3 states and writes here.
+    SESSION_MODE = "LONDON_NY"
+
+    # Legacy alias kept for backward compatibility with any direct reads.
+    # Now derived from SESSION_MODE in system.py — do not set this directly.
     SESSION_FILTER_ENABLED = True
 
     # ── Operating mode ────────────────────────────────────────────────────────
@@ -193,25 +202,22 @@ class Config:
     RISK_PERCENT        = 0.75
     MAX_RISK_PERCENT    = 1.0
     MIN_RISK_PERCENT    = 0.5
+    MAX_RISK_USD        = 20.0   # hard dollar cap — never risk more than this per trade
 
     # ── Funded account drawdown limits ────────────────────────────────────────
     FUNDED_MAX_DAILY_DD_PCT    = 4.5
     FUNDED_MAX_ALLTIME_DD_PCT  = 9.5
     FUNDED_RISK_PERCENT        = 0.5
 
-    # ── Session filter ────────────────────────────────────────────────────────
-    # When True: no entries during weekends or outside 06:00–22:00 UTC.
-    # Toggle from the GUI EXECUTION section or set here directly.
-    # Applies to both live and backtest.
-    SESSION_FILTER_ENABLED = True
+    # (SESSION_MODE is defined above — see first session block)
 
     # ── Trailing stop ─────────────────────────────────────────────────────────
     TRAIL_DISTANCE_PTS  = 1000
-    TRAIL_ACTIVATE_PTS  = 100
+    TRAIL_ACTIVATE_PTS  = 10
     TRAIL_POLL_SECONDS  = 5
 
     # ── Scalp hard lot cap ────────────────────────────────────────────────────
-    SCALP_MAX_LOTS      = 100.0
+    SCALP_MAX_LOTS      = 10.0
 
     # ── Structure thresholds (swing) ─────────────────────────────────────────
     # NOTE: MIN_RANGE_POINTS and FVG_MIN_GAP are NOT here — they come from

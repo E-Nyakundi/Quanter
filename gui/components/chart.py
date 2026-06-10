@@ -96,6 +96,11 @@ class EquityChart(tk.Frame):
         self._start = start
         self._schedule_redraw()
 
+    def set_start(self, start: float):
+        """Update the baseline start balance without clearing data."""
+        self._start = start
+        self._schedule_redraw()
+
     def push(self, balance: float, ts: Optional[datetime] = None):
         if ts is None:
             ts = datetime.now(NAIROBI_TZ)
@@ -416,7 +421,10 @@ class EquityChart(tk.Frame):
                       font=("Courier New", 8, "bold"))
         if self._data:
             final = self._data[-1][1]
-            pnl   = final - self._start
+            # Use start from actual first data point if start wasn't explicitly set
+            # (avoids phantom NET when live MT5 balance differs from default 10k)
+            effective_start = self._start if self._start > 0 else self._data[0][1]
+            pnl   = final - effective_start
             sign  = "+" if pnl >= 0 else ""
             n_tr  = len(self._data)
             c.create_text(pl + cw, 10, anchor="e",
