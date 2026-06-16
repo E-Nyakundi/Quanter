@@ -51,17 +51,57 @@ class MT5DataProvider:
         """
         Subscribe *symbol* in Market Watch if it isn't already visible.
         MT5 returns 'Terminal: Call failed' on data requests for hidden symbols.
+
+        Auto-suffix correction: if *symbol* is not found in the terminal at all,
+        this method queries every available gold/XAU symbol, finds the one that
+        matches the canonical root (e.g. 'XAUUSD') with a different suffix, patches
+        the active broker profile in-memory, persists the corrected suffix to
+        broker_paths.json, and continues — no manual intervention required.
+
         Returns True when the symbol is ready to use.
         """
         info = mt5.symbol_info(symbol)
+
         if info is None:
-            self.log.error(
-                f"Symbol '{symbol}' not found in this terminal. "
-                f"Check the suffix in the broker switcher."
-            )
-            # Print all gold symbols to help the user find the right name
-            self.diagnose_symbol()
-            return False
+            # ── Auto-detect the correct suffix ────────────────────────────────
+            all_symbols = mt5.symbols_get()
+            available   = [s.name for s in all_symbols] if all_symbols else []
+
+            profile   = active_profile()
+            canonical = self.config.SYMBOL  # e.g. "XAUUSD"
+
+            detected_suffix = profile.auto_detect_suffix(canonical, available)
+
+            if detected_suffix is not None:
+                old_suffix = profile.symbol_suffix
+                profile.symbol_suffix = detected_suffix
+                corrected  = profile.resolve_symbol(canonical)
+
+                self.log.warning(
+                    f"Symbol '{symbol}' not found. "
+                    f"Auto-detected suffix '{detected_suffix}' → using '{corrected}'. "
+                    f"(was: '{old_suffix}')"
+                )
+
+                # Persist the fix so it survives restart
+                from core.broker_profiles import save_overrides
+                save_overrides()
+
+                # Re-run the check with the corrected symbol name
+                symbol = corrected
+                info   = mt5.symbol_info(symbol)
+
+            if info is None:
+                # Still not found even after auto-detect — log all gold symbols
+                # so the user can fix it manually if the broker uses an unusual name.
+                gold = [s for s in available
+                        if "XAU" in s.upper() or "GOLD" in s.upper()]
+                self.log.error(
+                    f"Symbol '{symbol}' not found in this terminal even after "
+                    f"auto-detect. Available gold/XAU symbols: {gold}. "
+                    f"Open the broker switcher (⚡ button) and set the suffix manually."
+                )
+                return False
 
         if not info.visible:
             self.log.info(f"'{symbol}' not in Market Watch — subscribing…")
@@ -187,25 +227,20 @@ class MT5DataProvider:
     def diagnose_symbol(self) -> None:
         """
         Log every gold/XAU symbol available in this terminal.
-        Helps confirm the correct suffix when switching brokers.
+        Called after connect() completes (suffix may already have been auto-corrected).
         """
         all_symbols = mt5.symbols_get()
         if not all_symbols:
             self.log.info("diagnose_symbol: no symbols returned from terminal")
             return
 
-        matches = [
+        gold_symbols = [
             s.name for s in all_symbols
             if "XAU" in s.name.upper() or "GOLD" in s.name.upper()
         ]
         wanted = self._broker_symbol()
-        status = "✓ FOUND" if wanted in matches else "✗ NOT FOUND"
+        status = "✓ FOUND" if wanted in gold_symbols else "✗ NOT FOUND"
         self.log.info(
-            f"Gold symbols in terminal: {matches}  |  "
+            f"Gold symbols in terminal: {gold_symbols}  |  "
             f"'{wanted}' → {status}"
         )
-        if wanted not in matches:
-            self.log.warning(
-                f"Fix: open the broker switcher (⚡ button), "
-                f"set suffix to match one of {matches}, then Apply & Save."
-            )

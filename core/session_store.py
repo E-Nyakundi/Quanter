@@ -100,15 +100,27 @@ class SessionStore:
 
                 # ── Per-day table ─────────────────────────────────────────────
                 day = self._daily.setdefault(day_key, {
-                    "date":     day_key,
-                    "trades":   0,
-                    "wins":     0,
-                    "pnl_usd":  0.0,
+                    "date":         day_key,
+                    "trades":       0,
+                    "wins":         0,
+                    "pnl_usd":      0.0,
+                    "start_balance": new_balance,  # balance at first trade of the day
+                    "peak_balance":  new_balance,  # intraday peak for DDD calc
+                    "max_dd_pct":    0.0,          # worst intraday drawdown %
                 })
                 day["trades"]  += 1
                 day["pnl_usd"] += pnl_usd
                 if pnl_usd > 0:
                     day["wins"] += 1
+
+                # Update intraday peak and max drawdown for this day
+                if new_balance > day["peak_balance"]:
+                    day["peak_balance"] = new_balance
+                day_peak = day["peak_balance"]
+                if day_peak > 0:
+                    day_dd = (day_peak - new_balance) / day_peak * 100.0
+                    if day_dd > day["max_dd_pct"]:
+                        day["max_dd_pct"] = day_dd
 
                 # ── Session P&L ───────────────────────────────────────────────
                 today_key = datetime.now(NAIROBI_TZ).date()
@@ -149,11 +161,12 @@ class SessionStore:
                 t  = d["trades"]
                 w  = d["wins"]
                 daily_rows.append({
-                    "date":    str(day),
-                    "trades":  t,
-                    "wins":    w,
-                    "pnl_usd": d["pnl_usd"],
-                    "wr_pct":  w / t * 100.0 if t > 0 else None,
+                    "date":       str(day),
+                    "trades":     t,
+                    "wins":       w,
+                    "pnl_usd":   d["pnl_usd"],
+                    "wr_pct":    w / t * 100.0 if t > 0 else None,
+                    "max_dd_pct": d.get("max_dd_pct", 0.0),
                 })
 
             eq  = list(self._equity)

@@ -1,0 +1,8 @@
+{
+  "session_mode": "ALL_SESSIONS",
+  "risk_slider": 300,
+  "wr_slider": 55,
+  "tp_combo": "Trail",
+  "trail_gap": "2000",
+  "balance": "35"
+}

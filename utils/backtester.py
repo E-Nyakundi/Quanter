@@ -44,7 +44,10 @@ import pandas as pd
 
 from core.config         import Config
 from core.session_filter import SessionFilter, SESSION_LONDON_NY
-from core.pepperstone    import get_env, spread_in_price, commission_per_lot, latency_seconds
+from core.pepperstone    import (
+    get_env, spread_in_price, commission_per_lot, latency_seconds,
+    build_fake_symbol_info,
+)
 from core.telemetry      import flush_telemetry
 from system              import ICTSMCSystem
 
@@ -163,22 +166,31 @@ class _HistoricalDataProvider:
     """
 
     def __init__(self, config: Config, full_data: Dict[str, pd.DataFrame],
-                 file_mode: bool = False):
+                 file_mode: bool = False, balance: float = 10_000.0):
         self.config    = config
         self.log       = logging.getLogger(__name__)
         self._full     = full_data
         self._as_of:   Optional[pd.Timestamp] = None
         self._file_mode = file_mode
+        # Mutable — the backtest loop updates this after every closed trade
+        # so lot sizing compounds with the simulated account balance instead
+        # of being pinned to whatever value was passed in at construction.
+        self.balance   = balance
 
     def connect(self)    -> bool: return True
     def disconnect(self) -> None: pass
 
     def get_account_balance(self) -> float:
-        return 10_000.0
+        return self.balance
 
     def get_symbol_info(self):
         if self._file_mode:
-            return None   # callers that need symbol_info handle None gracefully
+            # No live MT5 connection in file/local-store backtests — synthesize
+            # a realistic symbol_info from the Pepperstone broker profile.
+            # Previously this returned None, which made calculate_lot_size()
+            # and _calc_scalp_lots() silently fall back to a fixed 0.01 lots
+            # on every single trade — see build_fake_symbol_info() docstring.
+            return build_fake_symbol_info(self.config.SYMBOL, self.config)
         import MetaTrader5 as mt5
         return mt5.symbol_info(self.config.SYMBOL)
 
@@ -235,22 +247,25 @@ class _HistoricalDataProvider:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class Backtester:
-    # Class-level cache shared across all Backtester instances.
+    # Class-level in-memory cache (MT5 path only).
+    # The local-store path reads directly from on-disk Parquet — no memory cache needed.
     # Key: (symbol, mode, start_date_iso, end_date_iso)
-    # Value: dict of DataFrames keyed by TF label ("M5", "M15", "H1", "H4")
+    # Value: dict of DataFrames keyed by TF label
     _data_cache: Dict[Tuple, Dict[str, "pd.DataFrame"]] = {}
 
     def __init__(self, config: Config, sim_balance: float = 10_000.0,
-                 leverage: int = 100, data_dir: Optional[str] = None):
-        self.config       = config
-        self.sim_balance  = sim_balance
-        self.leverage     = leverage
-        self.data_dir     = data_dir   # if set, use file mode instead of MT5
-        self.log          = logging.getLogger(__name__)
+                 leverage: int = 100, data_dir: Optional[str] = None,
+                 use_local_store: bool = False):
+        self.config          = config
+        self.sim_balance     = sim_balance
+        self.leverage        = leverage
+        self.data_dir        = data_dir         # CSV/file mode
+        self.use_local_store = use_local_store  # persistent Parquet store mode
+        self.log             = logging.getLogger(__name__)
 
     @classmethod
     def clear_cache(cls) -> None:
-        """Discard all cached MT5 data (call when symbol or mode changes)."""
+        """Discard in-memory MT5 cache. Does NOT touch the local Parquet store."""
         cls._data_cache.clear()
 
     def _cache_key(self, fetch_start: datetime, fetch_end: datetime) -> Tuple:
@@ -262,9 +277,71 @@ class Backtester:
         )
 
     def run_backtest(self, start_date: datetime, end_date: datetime) -> List[Dict]:
+        if self.use_local_store:
+            return self._run_local_backtest(start_date, end_date)
         if self.data_dir:
             return self._run_file_backtest(start_date, end_date)
         return self._run_mt5_backtest(start_date, end_date)
+
+    # ── Local-store backtest (persistent Parquet) ─────────────────────────────
+
+    def _run_local_backtest(self, start_date: datetime, end_date: datetime) -> List[Dict]:
+        from execution.data_store import get_store
+        store  = get_store()
+        symbol = self.config.SYMBOL
+
+        self.log.info(
+            f"Local-store backtest | {start_date.date()} → {end_date.date()} | "
+            f"symbol={symbol}"
+        )
+
+        if not store.has_data(symbol):
+            self.log.error(
+                f"No local data found for {symbol}. "
+                "Use 'Sync Local Store' in the GUI to download data first."
+            )
+            return []
+
+        # Load all timeframes from the store (M1 sliced, rest resampled)
+        all_data = store.load_range(symbol, start_date, end_date, warmup_days=30)
+
+        # Validate required timeframes
+        missing = [tf for tf in ("M1", "M5") if all_data.get(tf) is None]
+        if missing:
+            self.log.error(
+                f"Required timeframes missing from local store: {missing}. "
+                f"The stored data may not cover {start_date.date()} – {end_date.date()}."
+            )
+            return []
+
+        # Synthesise missing higher TFs from M1 (fallback, usually not needed)
+        if all_data.get("H4") is None and all_data.get("H1") is not None:
+            self.log.info("  H4 missing — synthesising from H1")
+            all_data["H4"] = _synthesise_h4(all_data["H1"])
+
+        system        = ICTSMCSystem(self.config, auto_execute=False)
+        hist_provider = _HistoricalDataProvider(
+            self.config, all_data, file_mode=True, balance=self.sim_balance)
+        system.data_provider = hist_provider
+
+        m5       = all_data["M5"]
+        sim_bars = m5[
+            (m5["time"] >= pd.Timestamp(start_date)) &
+            (m5["time"] <= pd.Timestamp(end_date))
+        ].reset_index(drop=True)
+
+        if sim_bars.empty:
+            self.log.error(
+                f"No M5 bars in simulation window {start_date.date()} – {end_date.date()}. "
+                "Try syncing the local store to get more recent data."
+            )
+            return []
+
+        self.log.info(
+            f"M5 bars in sim window: {len(sim_bars)} | "
+            f"step every {BACKTEST_STEP_BARS} bars"
+        )
+        return self._run_loop(system, hist_provider, sim_bars)
 
     # ── File-based backtest ───────────────────────────────────────────────────
 
@@ -314,7 +391,8 @@ class Backtester:
                 all_data[tf] = df
 
         system        = ICTSMCSystem(self.config, auto_execute=False)
-        hist_provider = _HistoricalDataProvider(self.config, all_data, file_mode=True)
+        hist_provider = _HistoricalDataProvider(
+            self.config, all_data, file_mode=True, balance=self.sim_balance)
         system.data_provider = hist_provider
 
         m5       = all_data.get("M5", pd.DataFrame())
@@ -368,7 +446,8 @@ class Backtester:
             )
 
         system               = ICTSMCSystem(self.config, auto_execute=False)
-        hist_provider        = _HistoricalDataProvider(self.config, full_data, file_mode=False)
+        hist_provider        = _HistoricalDataProvider(
+            self.config, full_data, file_mode=False, balance=self.sim_balance)
         system.data_provider = hist_provider
 
         m5       = full_data["M5"]
@@ -397,15 +476,32 @@ class Backtester:
           until that trade resolves (trail exit, SL hit, or hard TP hit in
           _simulate_trail).  Only then does the backtester re-enter on the
           next qualifying signal.  This matches live system behaviour exactly.
+
+        Balance compounding:
+          hist_provider.balance is the single source of truth for both lot
+          sizing (read by system.run_cycle() -> data_provider.get_account_
+          balance()) and realized P&L.  After each trade resolves we compute
+          its USD P&L directly from the lot size that was ACTUALLY used
+          (itself sized off the running balance) and feed the updated
+          balance back into hist_provider before the next cycle — this is
+          what makes lot size and account balance compound together instead
+          of every trade being sized off a frozen starting balance.
         """
         results: List[Dict] = []
         session_mode = getattr(system.config, "SESSION_MODE", SESSION_LONDON_NY)
         sf = SessionFilter(mode=session_mode)
         in_trade: bool = False        # True while a simulated trade is open
 
+        running_balance = hist_provider.balance
+        pip_value        = get_env(self.config.SYMBOL)["PIP_VALUE_USD"]
+        mode             = system.config.MODE
+
         for i in range(0, len(sim_bars), BACKTEST_STEP_BARS):
-            bar_time             = sim_bars["time"].iloc[i]
-            hist_provider._as_of = bar_time
+            bar_time              = sim_bars["time"].iloc[i]
+            hist_provider._as_of  = bar_time
+            # Feed the compounding balance forward BEFORE this cycle runs so
+            # the signal's lot size reflects the result of every prior trade.
+            hist_provider.balance = running_balance
 
             # Convert to timezone-aware datetime for session filter
             bar_dt = bar_time.to_pydatetime()
@@ -423,6 +519,9 @@ class Backtester:
                     "tp1":           None, "tp2":       None, "tp3": None,
                     "lot_size":      None, "trail_exit": None, "trail_pnl_pts": None,
                     "kill_gate":     "G1·SESSION",
+                    "executed":      False,
+                    "pnl":           None,
+                    "balance_after": round(running_balance, 2),
                 })
                 continue
 
@@ -441,27 +540,84 @@ class Backtester:
                     "trail_exit":    None,
                     "trail_pnl_pts": None,
                     "kill_gate":     telem.kill_label,
+                    "pnl":           None,
+                    "balance_after": round(running_balance, 2),
                 }
 
                 if signal.signal in ("BUY", "SELL") and signal.entry and signal.stop_loss:
                     if in_trade:
                         # Previous trade still open — skip this signal
-                        result_row["signal"] = "NO TRADE"
-                        result_row["reason"] = "IN_TRADE (one-at-a-time)"
+                        result_row["signal"]   = "NO TRADE"
+                        result_row["reason"]   = "IN_TRADE (one-at-a-time)"
                         result_row["kill_gate"] = "G·IN_TRADE"
+                        result_row["executed"] = False
                     else:
+                        # ── Mirror executor.py's broker-SL lot rescale ──────
+                        # The engine sizes signal.lot_size against the tight
+                        # STRUCTURAL stop (signal.stop_loss). The live
+                        # executor places the broker-side protective stop at
+                        # the WIDER of TRAIL_GAP_PTS or the broker minimum,
+                        # then scales lots down so dollar risk stays constant
+                        # against that wider stop (see executor.py "TASK 2
+                        # FIX"). Without doing the same here, the backtest
+                        # would simulate roughly double the live position
+                        # size whenever trail_gap > structural SL distance —
+                        # which is the common case for the scalp engine
+                        # (15pt structural cap vs 30pt default trail gap).
+                        signal.lot_size = self._resolve_broker_lot_size(signal)
+
                         # Enter the trade and simulate its exit
                         in_trade = True
                         trail_exit, trail_pts = self._simulate_trail(sim_bars, i, signal)
+                        result_row["lot_size"]      = signal.lot_size
                         result_row["trail_exit"]    = trail_exit
                         result_row["trail_pnl_pts"] = trail_pts
+                        result_row["executed"]      = True   # simulated execution
                         telem.attach_outcome(trail_exit, trail_pts)
                         # Trade has resolved → allow next signal
                         in_trade = False
 
+                        # ── Realized $ P&L from the ACTUAL lot size used for
+                        # this trade (sized off running_balance above, then
+                        # broker-SL-rescaled above), not a re-derived
+                        # approximation.  trail_pts is already net of
+                        # commission (see _net_pts_after_commission inside
+                        # _simulate_trail), so this is the true net result.
+                        if trail_pts is not None and signal.lot_size:
+                            pnl_usd = round(trail_pts * pip_value * signal.lot_size, 2)
+                            running_balance += pnl_usd
+                            result_row["pnl"]           = pnl_usd
+                            result_row["balance_after"] = round(running_balance, 2)
+
+                            # Feed the live edge tracker exactly like the
+                            # executor does in live trading, so
+                            # _effective_risk_pct() can ramp from
+                            # BASE_RISK_PCT to the configured RISK_PERCENT as
+                            # the backtest itself proves out an edge — instead
+                            # of staying pinned at the conservative base rate
+                            # for the entire backtest (it was never fed any
+                            # trade results before this fix).
+                            try:
+                                won = pnl_usd > 0
+                                if mode == "funded" and hasattr(system, "funded_engine"):
+                                    system.funded_engine.record_trade_result(won)
+                                elif mode == "scalp" and hasattr(system, "scalp_engine"):
+                                    system.scalp_engine.record_trade_result(won)
+                            except Exception:
+                                pass
+                        # else: trade entered but ran off the end of the
+                        # dataset before resolving — leave pnl=None, don't
+                        # touch running_balance or the edge tracker.
+                else:
+                    result_row["executed"] = False
+
                 results.append(result_row)
             except Exception as exc:
                 self.log.warning(f"Cycle error at {bar_time}: {exc}")
+
+        # Final balance settles back onto the provider so callers inspecting
+        # hist_provider.balance after run_backtest() see the ending balance.
+        hist_provider.balance = running_balance
 
         trades = sum(1 for r in results if r["signal"] not in ("NO TRADE",))
         self.log.info(
@@ -546,6 +702,41 @@ class Backtester:
             )
             return None
         return df
+
+    # ── Broker-SL lot rescale (mirrors executor.py) ───────────────────────────
+
+    def _resolve_broker_lot_size(self, signal) -> float:
+        """
+        Mirror execution/executor.py's broker-SL lot rescale so backtest risk
+        matches what the live executor would actually place.
+
+        signal.lot_size was sized against the engine's STRUCTURAL stop loss
+        (signal.stop_loss — for the scalp engine this is capped tight, e.g.
+        15pts). The live executor places the broker-side protective stop at
+        the WIDER of TRAIL_GAP_PTS or the broker's minimum stop distance,
+        then scales the lot size down so dollar risk stays constant against
+        that wider stop. We don't have a live broker's trade_stops_level in
+        backtest, so — same as the dominant real-world case — we use
+        TRAIL_GAP_PTS as the broker SL distance.
+        """
+        if not signal.lot_size or not signal.stop_loss or not signal.entry:
+            return signal.lot_size or 0.0
+
+        point          = self.config.symbol_param("POINT")
+        trail_gap_pts  = self.config.symbol_param("TRAIL_GAP_PTS")
+        broker_sl_dist = trail_gap_pts * point
+        structural_sl_dist = abs(signal.entry - signal.stop_loss)
+
+        if broker_sl_dist > structural_sl_dist > 0:
+            scale_factor = structural_sl_dist / broker_sl_dist
+            env          = get_env(self.config.SYMBOL)
+            lot_step     = env["LOT_STEP"]
+            lot_min      = env["MIN_LOT"]
+            scaled       = max(
+                lot_min, round(signal.lot_size * scale_factor / lot_step) * lot_step
+            )
+            return scaled
+        return signal.lot_size
 
     # ── Trail simulation ──────────────────────────────────────────────────────
 

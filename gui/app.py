@@ -1,30 +1,42 @@
 """
 gui/app.py
 ==========
-QuanterApp — top-level Tk window and orchestrator.
+QuanterApp — top-level QMainWindow and orchestrator.
 
 Responsibilities
 ----------------
 - Build the three-panel layout (left controls, centre tabs, right stats)
-- Own the inter-thread queue and _poll_queue loop
+- Own the inter-thread queue and _poll_queue timer
 - Handle _start_live / _start_backtest / _stop
-- Delegate rendering to VirtualFeed, EquityChart, PositionManager
+- Delegate rendering to VirtualFeed, EquityChart, PositionManager, PerformancePanel
 """
 
 from __future__ import annotations
 
+import calendar
+import json
+import os
 import queue
 import random
 import threading
 import time
-import tkinter as tk
-import tkinter.filedialog as filedialog
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
+from PyQt6.QtCore import Qt, QTimer, QSize
+from PyQt6.QtGui import QFont, QColor
+from PyQt6.QtWidgets import (
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
+    QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QPushButton, QRadioButton,
+    QScrollArea, QScrollBar, QSizePolicy, QSlider, QSplitter,
+    QStackedWidget, QStatusBar, QToolButton, QVBoxLayout, QWidget,
+    QGridLayout, QSpinBox, QCalendarWidget,
+)
+
 from gui.theme import (
-    THEMES, T, _t, _tag, _recolour_tree, apply_theme,
-    FONT_LABEL, FONT_SMALL, FONT_TINY, FONT_BIG, FONT_MED,
+    THEMES, T, _t, apply_theme, apply_qt_stylesheet, build_stylesheet,
+    FONT_MONO, qfont,
 )
 from gui.components.feed        import VirtualFeed
 from gui.components.chart       import EquityChart
@@ -39,6 +51,7 @@ NAIROBI_TZ = timezone(timedelta(hours=3))
 UTC_TZ     = timezone.utc
 
 POLL_BATCH_SIZE = 80
+POLL_INTERVAL_MS = 150
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -69,52 +82,116 @@ def _current_session():
 #  DATE PICKER
 # ─────────────────────────────────────────────────────────────────────────────
 
-class _DatePicker(tk.Toplevel):
-    DAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+class _DatePicker(QDialog):
+    """
+    Compact calendar date-picker dialog.
+    Clicking a day emits a date string YYYY-MM-DD to the connected QLineEdit.
+    """
+    MONTHS = ["Jan","Feb","Mar","Apr","May","Jun",
+              "Jul","Aug","Sep","Oct","Nov","Dec"]
 
-    def __init__(self, anchor: tk.Widget, var: tk.StringVar, initial: date):
-        super().__init__(anchor)
-        self.overrideredirect(True)
-        self.configure(bg=_t("BG3"))
-        self._var   = var
+    def __init__(self, parent: QWidget, initial: date, on_pick):
+        super().__init__(parent, Qt.WindowType.Popup)
+        self.setStyleSheet(f"background:{_t('BG3')};color:{_t('TEXT')};")
+        self._on_pick = on_pick
         self._year  = initial.year
         self._month = initial.month
+        self._day   = initial.day
         self._build()
-        self.update_idletasks()
-        x = anchor.winfo_rootx()
-        y = anchor.winfo_rooty() + anchor.winfo_height() + 2
-        self.geometry(f"+{x}+{y}")
-        self.focus_set()
-        self.bind("<FocusOut>", lambda e: self.destroy())
 
     def _build(self):
-        for w in self.winfo_children():
-            w.destroy()
-        self.configure(bg=_t("BG3"))
-        hdr = tk.Frame(self, bg=_t("BG3"))
-        hdr.pack(fill="x", pady=4, padx=4)
-        tk.Button(hdr, text="◀", bg=_t("BG3"), fg=_t("ACCENT"), relief="flat",
-                  font=FONT_LABEL, command=self._prev, cursor="hand2").pack(side="left")
-        tk.Label(hdr, text=date(self._year, self._month, 1).strftime("%B %Y"),
-                 bg=_t("BG3"), fg=_t("TEXT"),
-                 font=("Courier New", 9, "bold")).pack(side="left", expand=True)
-        tk.Button(hdr, text="▶", bg=_t("BG3"), fg=_t("ACCENT"), relief="flat",
-                  font=FONT_LABEL, command=self._next, cursor="hand2").pack(side="right")
-        grid = tk.Frame(self, bg=_t("BG3"))
-        grid.pack(padx=4, pady=(0, 4))
-        for c, d in enumerate(self.DAYS):
-            tk.Label(grid, text=d, bg=_t("BG3"), fg=_t("MUTED"),
-                     font=FONT_TINY, width=3).grid(row=0, column=c)
-        import calendar
+        # Remove any existing layout
+        old = self.layout()
+        if old:
+            QWidget().setLayout(old)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(4)
+
+        # ── Nav row ──────────────────────────────────────────────────────────
+        nav = QHBoxLayout()
+        nav.setSpacing(4)
+
+        prev_btn = QPushButton("◀")
+        prev_btn.setFixedWidth(28)
+        prev_btn.setStyleSheet(f"background:{_t('BG3')};color:{_t('ACCENT')};border:none;")
+        prev_btn.clicked.connect(self._prev)
+        nav.addWidget(prev_btn)
+
+        self._month_combo = QComboBox()
+        self._month_combo.addItems(self.MONTHS)
+        self._month_combo.setCurrentIndex(self._month - 1)
+        self._month_combo.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('TEXT')};border:1px solid {_t('BORDER')};")
+        self._month_combo.currentIndexChanged.connect(
+            lambda i: self._set_month(i + 1))
+        nav.addWidget(self._month_combo)
+
+        self._year_spin = QSpinBox()
+        self._year_spin.setRange(2000, 2099)
+        self._year_spin.setValue(self._year)
+        self._year_spin.setFixedWidth(62)
+        self._year_spin.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('ACCENT')};border:1px solid {_t('BORDER')};")
+        self._year_spin.valueChanged.connect(self._set_year)
+        nav.addWidget(self._year_spin)
+
+        next_btn = QPushButton("▶")
+        next_btn.setFixedWidth(28)
+        next_btn.setStyleSheet(f"background:{_t('BG3')};color:{_t('ACCENT')};border:none;")
+        next_btn.clicked.connect(self._next)
+        nav.addWidget(next_btn)
+        root.addLayout(nav)
+
+        # ── Day headers ───────────────────────────────────────────────────────
+        grid = QGridLayout()
+        grid.setSpacing(1)
+        for c, d in enumerate(["Mo","Tu","We","Th","Fr","Sa","Su"]):
+            lbl = QLabel(d)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setStyleSheet(f"color:{_t('MUTED')};font-size:7pt;")
+            grid.addWidget(lbl, 0, c)
+
+        today = date.today()
         for r, week in enumerate(calendar.monthcalendar(self._year, self._month), 1):
             for c, day in enumerate(week):
                 if day == 0:
-                    tk.Label(grid, text="", bg=_t("BG3"), width=3).grid(row=r, column=c)
+                    grid.addWidget(QLabel(""), r, c)
+                    continue
+                is_sel   = (day == self._day)
+                is_today = (day == today.day and
+                            self._month == today.month and
+                            self._year  == today.year)
+                btn = QPushButton(str(day))
+                btn.setFixedSize(28, 22)
+                if is_sel:
+                    style = f"background:{_t('ACCENT')};color:{_t('BG')};border:none;font-size:7pt;"
+                elif is_today:
+                    style = f"background:{_t('BG2')};color:{_t('ACCENT')};border:none;font-size:7pt;"
                 else:
-                    tk.Button(grid, text=str(day), width=3, bg=_t("BG3"),
-                              fg=_t("TEXT"), relief="flat", font=FONT_TINY,
-                              cursor="hand2",
-                              command=lambda d=day: self._pick(d)).grid(row=r, column=c, pady=1)
+                    style = f"background:{_t('BG3')};color:{_t('TEXT')};border:none;font-size:7pt;"
+                btn.setStyleSheet(style)
+                btn.clicked.connect(lambda _checked, d=day: self._pick(d))
+                grid.addWidget(btn, r, c)
+        root.addLayout(grid)
+
+        # ── Today shortcut ────────────────────────────────────────────────────
+        today_btn = QPushButton("Today")
+        today_btn.setStyleSheet(
+            f"background:{_t('BG2')};color:{_t('ACCENT2')};border:none;padding:3px;font-size:8pt;")
+        today_btn.clicked.connect(self._pick_today)
+        root.addWidget(today_btn)
+
+    def _set_month(self, m: int):
+        self._month = m
+        self._day = min(self._day, calendar.monthrange(self._year, self._month)[1])
+        self._build()
+
+    def _set_year(self, y: int):
+        self._year = y
+        self._day  = min(self._day, calendar.monthrange(self._year, self._month)[1])
+        self._build()
 
     def _prev(self):
         self._month -= 1
@@ -129,1079 +206,1230 @@ class _DatePicker(tk.Toplevel):
         self._build()
 
     def _pick(self, day: int):
-        self._var.set(f"{self._year}-{self._month:02d}-{day:02d}")
-        self.destroy()
+        self._day = day
+        self._on_pick(f"{self._year}-{self._month:02d}-{day:02d}")
+        self.accept()
+
+    def _pick_today(self):
+        t = date.today()
+        self._on_pick(t.strftime("%Y-%m-%d"))
+        self.accept()
 
 
-def _date_entry(parent: tk.Widget, var: tk.StringVar, initial: str) -> tk.Frame:
-    var.set(initial)
+def _date_entry(parent: QWidget, initial: str, on_change=None) -> QWidget:
+    """
+    Date entry widget: editable QLineEdit + 📅 button that opens _DatePicker.
+    Returns a QWidget container. Call .get_date() for current value string.
+    """
+    today_str = date.today().strftime("%Y-%m-%d")
     try:
-        d0 = datetime.strptime(initial, "%Y-%m-%d").date()
+        datetime.strptime(initial, "%Y-%m-%d")
     except ValueError:
-        d0 = date.today()
-    frame = tk.Frame(parent, bg=_t("BG2"))
-    entry = tk.Entry(frame, textvariable=var, bg=_t("BG3"), fg=_t("TEXT"),
-                     font=FONT_LABEL, insertbackground=_t("ACCENT"), relief="flat",
-                     width=11, state="readonly", readonlybackground=_t("BG3"),
-                     highlightthickness=1, highlightbackground=_t("BORDER"),
-                     highlightcolor=_t("BORDER"))
-    entry.pack(side="left")
-    btn = tk.Button(frame, text="📅", bg=_t("BG3"), fg=_t("ACCENT"),
-                    relief="flat", font=FONT_LABEL, cursor="hand2", padx=3,
-                    command=lambda: _DatePicker(btn, var,
-                        datetime.strptime(var.get(), "%Y-%m-%d").date()
-                        if var.get() else date.today()))
-    btn.pack(side="left", padx=(2, 0))
+        initial = today_str
+
+    frame = QWidget(parent)
+    layout = QHBoxLayout(frame)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(2)
+
+    edit = QLineEdit(initial)
+    edit.setFixedWidth(90)
+    edit.setFont(qfont(9))
+    edit.setStyleSheet(
+        f"background:{_t('BG3')};color:{_t('TEXT')};border:1px solid {_t('BORDER')};"
+        f"padding:2px 4px;")
+    if on_change:
+        edit.textChanged.connect(on_change)
+    layout.addWidget(edit)
+
+    def _open():
+        try:
+            current = datetime.strptime(edit.text().strip(), "%Y-%m-%d").date()
+        except ValueError:
+            current = date.today()
+        def _set(s):
+            edit.setText(s)
+        picker = _DatePicker(frame, current, _set)
+        picker.move(frame.mapToGlobal(frame.rect().bottomLeft()))
+        picker.exec()
+
+    cal_btn = QPushButton("📅")
+    cal_btn.setFixedSize(28, 24)
+    cal_btn.setStyleSheet(
+        f"background:{_t('BG3')};color:{_t('ACCENT')};border:none;font-size:10pt;")
+    cal_btn.clicked.connect(_open)
+    layout.addWidget(cal_btn)
+
+    frame.get_date = lambda: edit.text()
+    frame._edit    = edit
     return frame
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  HELPER WIDGETS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _section_header(title: str) -> QLabel:
+    lbl = QLabel(title)
+    lbl.setFont(qfont(8, bold=True))
+    lbl.setStyleSheet(
+        f"background:{_t('BG3')};color:{_t('MUTED')};"
+        f"padding:4px 8px;letter-spacing:1px;")
+    lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    return lbl
+
+
+def _stat_box(label: str, color_key: str = "TEXT", font_size: int = 18) -> tuple:
+    """Returns (container QFrame, value QLabel)."""
+    frame = QFrame()
+    frame.setStyleSheet(f"background:{_t('BG3')};border-radius:2px;")
+    v = QVBoxLayout(frame)
+    v.setContentsMargins(8, 5, 8, 5)
+    v.setSpacing(0)
+    title_lbl = QLabel(label)
+    title_lbl.setFont(qfont(7))
+    title_lbl.setStyleSheet(f"color:{_t('MUTED')};background:transparent;")
+    val_lbl = QLabel("—")
+    val_lbl.setFont(qfont(font_size, bold=True))
+    val_lbl.setStyleSheet(f"color:{_t(color_key)};background:transparent;")
+    v.addWidget(title_lbl)
+    v.addWidget(val_lbl)
+    return frame, val_lbl
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  ACCORDION SECTION
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _Accordion(QWidget):
+    """Collapsible section with a header toggle button and a body widget."""
+
+    def __init__(self, title: str, expanded: bool = True, parent=None):
+        super().__init__(parent)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self._expanded = expanded
+
+        hdr = QPushButton(("▼ " if expanded else "▶ ") + title)
+        hdr.setFont(qfont(8, bold=True))
+        hdr.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('MUTED')};"
+            f"border:none;text-align:left;padding:4px 8px;")
+        hdr.clicked.connect(self._toggle)
+        root.addWidget(hdr)
+        self._hdr = hdr
+
+        self._body = QWidget()
+        self._body.setStyleSheet(f"background:{_t('BG2')};")
+        body_layout = QVBoxLayout(self._body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        root.addWidget(self._body)
+        self._body_layout = body_layout
+
+        if not expanded:
+            self._body.hide()
+
+    def body_layout(self) -> QVBoxLayout:
+        return self._body_layout
+
+    def add_widget(self, w: QWidget):
+        self._body_layout.addWidget(w)
+
+    def _toggle(self):
+        self._expanded = not self._expanded
+        self._body.setVisible(self._expanded)
+        self._hdr.setText(("▼ " if self._expanded else "▶ ") + self._hdr.text()[2:])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  QUANTER APP
 # ─────────────────────────────────────────────────────────────────────────────
 
-class QuanterApp(tk.Tk):
+class QuanterApp(QMainWindow):
     def __init__(self):
         super().__init__()
         _bp = active_profile()
-        self.title(f"QUANTER  //  {_bp.name.upper()}  //  XAUUSD ICT·SMC")
-        self.geometry("1420x840")
-        self.minsize(1080, 660)
-        self.resizable(True, True)
+        self.setWindowTitle(f"QUANTER  //  {_bp.name.upper()}  //  XAUUSD ICT·SMC")
+        self.resize(1420, 840)
+        self.setMinimumSize(1080, 660)
+
+        # Apply Qt stylesheet from theme
+        apply_qt_stylesheet(QApplication.instance(), "Dark")
 
         self._q           = queue.Queue()
         self._run_thread: Optional[threading.Thread] = None
         self._stop_flag   = threading.Event()
-        self._is_live     = False   # True while live MT5 session is running
-        self._live_recorded_deals: set = set()  # MT5 deal tickets already in session_store
+        self._is_live     = False
+        self._live_recorded_deals: set = set()
 
         self._results:    List[dict] = []
         self._wins        = 0
         self._losses      = 0
         self._sim_balance = 10_000.0
         self._start_bal   = 10_000.0
+        # Tracks open backtest "slots" so incoming signals while in a trade
+        # are ignored for P&L / positions / equity.
+        self._bt_open_trades: int = 0
 
-        # Performance tracking
         self._session_store = SessionStore(start_balance=10_000.0)
-
-        # Funded drawdown tracking
         self._daily_start_bal  = 10_000.0
         self._last_day_checked: Optional[date] = None
 
-        self._theme_name = tk.StringVar(value="Dark")
+        self._current_theme = "Dark"
+        self._symbol        = "XAUUSD"
+        self._session_mode  = "LONDON_NY"
 
-        self.configure(bg=_t("BG"))
         self._build_ui()
-        self._poll_queue()
-        # Hook window close → save session then quit cleanly
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # Restore persisted UI settings (session mode, sliders, balance, etc.)
+        self._load_ui_settings()
+
+        # Poll timer (replaces Tkinter after())
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll_queue)
+        self._poll_timer.start(POLL_INTERVAL_MS)
+
+        # Clock timer
+        self._clock_timer = QTimer(self)
+        self._clock_timer.timeout.connect(self._tick_clock)
+        self._clock_timer.start(1000)
+
+        # Session badge timer
+        self._session_timer = QTimer(self)
+        self._session_timer.timeout.connect(self._tick_session)
+        self._session_timer.start(10_000)
+        self._tick_clock()
+        self._tick_session()
+
+        # Local store status
+        QTimer.singleShot(500, self._refresh_local_store_label)
+        self._start_local_auto_sync()
+
+    def closeEvent(self, event):
+        try:
+            self._stop_flag.set()
+            self._save_ui_settings()
+            self._save_session_to_disk()
+        except Exception:
+            pass
+        event.accept()
 
     # ─────────────────────────────────────────────────────────────────────────
     #  UI SKELETON
     # ─────────────────────────────────────────────────────────────────────────
 
     def _build_ui(self):
-        # Top bar
-        top = tk.Frame(self, bg=_t("BG"), height=46)
-        _tag(top, "bg")
-        top.pack(fill="x", side="top")
-        top.pack_propagate(False)
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_v = QVBoxLayout(central)
+        main_v.setContentsMargins(0, 0, 0, 0)
+        main_v.setSpacing(0)
 
-        title_lbl = tk.Label(top, text="◈ QUANTER", bg=_t("BG"), fg=_t("ACCENT"),
-                             font=("Courier New", 15, "bold"), padx=16)
-        _tag(title_lbl, "bg", "accent")
-        title_lbl.pack(side="left", pady=8)
+        # ── Top bar ───────────────────────────────────────────────────────────
+        top = QWidget()
+        top.setFixedHeight(46)
+        top.setStyleSheet(f"background:{_t('BG')};")
+        top_h = QHBoxLayout(top)
+        top_h.setContentsMargins(0, 0, 0, 0)
+        top_h.setSpacing(0)
 
-        # ── Symbol pill switcher ──────────────────────────────────────────────
-        self._symbol_var = tk.StringVar(value="XAUUSD")
-        self._symbol_btns: dict = {}
+        title_lbl = QLabel("◈ QUANTER")
+        title_lbl.setFont(qfont(15, bold=True))
+        title_lbl.setStyleSheet(f"color:{_t('ACCENT')};background:transparent;padding:0 16px;")
+        top_h.addWidget(title_lbl)
 
-        pill_frame = tk.Frame(top, bg=_t("BG"))
-        _tag(pill_frame, "bg")
-        pill_frame.pack(side="left", padx=(4, 0))
-
+        # Symbol pill switcher
+        self._symbol_btns: Dict[str, QPushButton] = {}
         _SYMBOL_ORDER = ["XAUUSD", "BTCUSD", "EURUSD", "USDJPY", "GBPUSD"]
-
-        def _make_pill(sym: str):
-            is_primary = (sym == "XAUUSD")
-            btn = tk.Button(
-                pill_frame, text=sym,
-                bg=_t("ACCENT") if is_primary else _t("BG3"),
-                fg=_t("BG")     if is_primary else _t("TEXT2"),
-                font=("Courier New", 7, "bold"),
-                relief="flat", padx=6, pady=2,
-                cursor="hand2", bd=0,
-                command=lambda s=sym: self._switch_symbol(s),
-            )
-            _tag(btn, "symbol_pill_active" if is_primary else "symbol_pill")
-            btn.pack(side="left", padx=2, pady=8)
-            self._symbol_btns[sym] = btn
-
+        pill_widget = QWidget()
+        pill_widget.setStyleSheet(f"background:{_t('BG')};")
+        pill_h = QHBoxLayout(pill_widget)
+        pill_h.setContentsMargins(4, 0, 4, 0)
+        pill_h.setSpacing(4)
         for sym in _SYMBOL_ORDER:
-            _make_pill(sym)
+            is_primary = (sym == "XAUUSD")
+            btn = QPushButton(sym)
+            btn.setFont(qfont(7, bold=True))
+            btn.setFixedHeight(22)
+            if is_primary:
+                btn.setStyleSheet(
+                    f"background:{_t('ACCENT')};color:{_t('BG')};"
+                    f"border:none;padding:0 6px;border-radius:2px;")
+            else:
+                btn.setStyleSheet(
+                    f"background:{_t('BG3')};color:{_t('TEXT2')};"
+                    f"border:none;padding:0 6px;border-radius:2px;")
+            btn.clicked.connect(lambda _c, s=sym: self._switch_symbol(s))
+            pill_h.addWidget(btn)
+            self._symbol_btns[sym] = btn
+        top_h.addWidget(pill_widget)
 
-        # Subtitle reflects active symbol
-        self._subtitle_var = tk.StringVar(value="XAUUSD  ·  ICT / SMC  ·  LIQUIDITY ENGINE")
-        sub_lbl = tk.Label(top, textvariable=self._subtitle_var,
-                           bg=_t("BG"), fg=_t("MUTED"), font=FONT_LABEL)
-        _tag(sub_lbl, "bg", "muted")
-        sub_lbl.pack(side="left", padx=(8, 0))
+        # Subtitle
+        self._subtitle_lbl = QLabel("XAUUSD  ·  ICT / SMC  ·  LIQUIDITY ENGINE")
+        self._subtitle_lbl.setFont(qfont(9))
+        self._subtitle_lbl.setStyleSheet(
+            f"color:{_t('MUTED')};background:transparent;padding:0 8px;")
+        top_h.addWidget(self._subtitle_lbl)
 
         # Session badge
-        self._session_var = tk.StringVar(value="")
-        self._session_lbl = tk.Label(top, textvariable=self._session_var,
-                                     bg=_t("BG"), fg=_t("ACCENT"),
-                                     font=("Courier New", 9, "bold"), padx=10)
-        _tag(self._session_lbl, "bg")
-        self._session_lbl.pack(side="left", padx=(16, 0))
-        self._tick_session()
+        self._session_lbl = QLabel("")
+        self._session_lbl.setFont(qfont(9, bold=True))
+        self._session_lbl.setStyleSheet(
+            f"color:{_t('ACCENT')};background:transparent;padding:0 10px;")
+        top_h.addWidget(self._session_lbl)
+
+        top_h.addStretch()
+
+        # Clock
+        self._clock_lbl = QLabel("")
+        self._clock_lbl.setFont(qfont(9))
+        self._clock_lbl.setStyleSheet(
+            f"color:{_t('TEXT2')};background:transparent;padding:0 12px;")
+        top_h.addWidget(self._clock_lbl)
 
         # Theme selector
-        theme_frame = tk.Frame(top, bg=_t("BG"))
-        _tag(theme_frame, "bg")
-        theme_frame.pack(side="right", padx=14, pady=6)
-        theme_lbl = tk.Label(theme_frame, text="THEME:", bg=_t("BG"),
-                              fg=_t("MUTED"), font=FONT_TINY)
-        _tag(theme_lbl, "bg", "muted")
-        theme_lbl.pack(side="left")
-        self._theme_radios = []
+        theme_widget = QWidget()
+        theme_widget.setStyleSheet(f"background:{_t('BG')};")
+        theme_h = QHBoxLayout(theme_widget)
+        theme_h.setContentsMargins(6, 0, 14, 0)
+        theme_h.setSpacing(4)
+        theme_lbl = QLabel("THEME:")
+        theme_lbl.setFont(qfont(7))
+        theme_lbl.setStyleSheet(f"color:{_t('MUTED')};background:transparent;")
+        theme_h.addWidget(theme_lbl)
+        self._theme_btn_grp = QButtonGroup(self)
+        self._theme_rbs: List[QRadioButton] = []
         for name in THEMES:
-            rb = tk.Radiobutton(
-                theme_frame, text=name, variable=self._theme_name, value=name,
-                bg=_t("BG"), fg=_t("TEXT2"), selectcolor=_t("BG3"),
-                activebackground=_t("BG"), activeforeground=_t("ACCENT"),
-                font=FONT_TINY, indicatoron=True, bd=0, relief="flat",
-                command=self._switch_theme,
-            )
-            _tag(rb, "radio_w")
-            rb.pack(side="left", padx=4)
-            self._theme_radios.append(rb)
+            rb = QRadioButton(name)
+            rb.setFont(qfont(7))
+            rb.setStyleSheet(
+                f"color:{_t('TEXT2')};background:transparent;")
+            rb.setChecked(name == "Dark")
+            rb.toggled.connect(lambda checked, n=name: checked and self._switch_theme(n))
+            self._theme_btn_grp.addButton(rb)
+            theme_h.addWidget(rb)
+            self._theme_rbs.append(rb)
+        top_h.addWidget(theme_widget)
 
-        self._clock_var = tk.StringVar(value="")
-        clock_lbl = tk.Label(top, textvariable=self._clock_var, bg=_t("BG"),
-                             fg=_t("TEXT2"), font=FONT_LABEL, padx=12)
-        _tag(clock_lbl, "bg", "text2")
-        clock_lbl.pack(side="right")
-        self._tick_clock()
+        main_v.addWidget(top)
 
-        sep = tk.Frame(self, bg=_t("BORDER"), height=1)
-        _tag(sep, "border_line")
-        sep.pack(fill="x")
+        # Separator
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet(f"color:{_t('BORDER')};")
+        sep.setFixedHeight(1)
+        main_v.addWidget(sep)
 
-        body = tk.Frame(self, bg=_t("BG"))
-        _tag(body, "bg")
-        body.pack(fill="both", expand=True)
+        # ── Body row ──────────────────────────────────────────────────────────
+        body = QWidget()
+        body_h = QHBoxLayout(body)
+        body_h.setContentsMargins(10, 10, 10, 10)
+        body_h.setSpacing(0)
 
-        self._build_left(body)
-        self._build_right(body)
-        self._build_center(body)
+        self._build_left(body_h)
+        self._build_center(body_h)
+        self._build_right(body_h)
 
-    def _switch_theme(self):
-        """Apply new theme palette in-place — no widget rebuild needed."""
-        apply_theme(self._theme_name.get())
-        _recolour_tree(self)
+        main_v.addWidget(body, 1)
+
+    def _switch_theme(self, name: str):
+        self._current_theme = name
+        apply_qt_stylesheet(QApplication.instance(), name)
+        # Recolour components that use _t() directly
         self._feed.recolour()
         self._equity_chart.recolour()
         self._pos_manager.recolour()
         self._perf_panel.recolour()
-        for rb in self._theme_radios:
-            try:
-                rb.configure(bg=_t("BG"), fg=_t("TEXT2"), selectcolor=_t("BG3"),
-                             activebackground=_t("BG"), activeforeground=_t("ACCENT"))
-            except tk.TclError:
-                pass
-        # Re-apply pill colours so active/inactive contrast survives theme change
-        active_sym = self._symbol_var.get()
-        for s, btn in self._symbol_btns.items():
-            active = (s == active_sym)
-            try:
-                btn.config(
-                    bg=_t("ACCENT") if active else _t("BG3"),
-                    fg=_t("BG")     if active else _t("TEXT2"),
-                )
-            except tk.TclError:
-                pass
 
     # ─────────────────────────────────────────────────────────────────────────
     #  LEFT PANEL
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _build_left(self, parent):
-        lf = tk.Frame(parent, bg=_t("BG2"), width=278)
-        _tag(lf, "bg2")
-        lf.pack(side="left", fill="y", padx=(10, 0), pady=10)
-        lf.pack_propagate(False)
+    def _build_left(self, parent_layout: QHBoxLayout):
+        outer = QWidget()
+        outer.setFixedWidth(278)
+        outer.setStyleSheet(f"background:{_t('BG2')};")
+        v = QVBoxLayout(outer)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
 
-        ic = tk.Canvas(lf, bg=_t("BG2"), highlightthickness=0)
-        _tag(ic, "canvas_bg2")
-        sb = tk.Scrollbar(lf, orient="vertical", command=ic.yview)
-        _tag(sb, "scrollbar")
-        self._left_inner = tk.Frame(ic, bg=_t("BG2"))
-        _tag(self._left_inner, "bg2")
-        self._left_inner.bind("<Configure>",
-            lambda e: ic.configure(scrollregion=ic.bbox("all")))
-        _left_win = ic.create_window((0, 0), window=self._left_inner, anchor="nw")
-        ic.configure(yscrollcommand=sb.set)
-        ic.bind("<Configure>",
-            lambda e: ic.itemconfigure(_left_win, width=e.width))
-        ic.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("border:none;background:transparent;")
 
-        def _on_mw(event):
-            delta = -1 if (getattr(event, "num", 0) == 5 or
-                           getattr(event, "delta", 1) < 0) else 1
-            ic.yview_scroll(-delta, "units")
-        for widget in (ic, self._left_inner):
-            widget.bind("<MouseWheel>", _on_mw)
-            widget.bind("<Button-4>",   _on_mw)
-            widget.bind("<Button-5>",   _on_mw)
-
-        inner = self._left_inner
-
-        # ── Accordion section helper ──────────────────────────────────────────
-        def accordion(title: str, expanded: bool = True):
-            state   = {"open": expanded}
-            header  = tk.Frame(inner, bg=_t("BG3"), cursor="hand2")
-            _tag(header, "bg3")
-            header.pack(fill="x", padx=6, pady=(6, 0))
-
-            arrow_lbl = tk.Label(
-                header,
-                text="▼" if expanded else "▶",
-                bg=_t("BG3"), fg=_t("ACCENT"),
-                font=("Courier New", 8, "bold"), padx=4,
-            )
-            _tag(arrow_lbl, "bg3", "accent")
-            arrow_lbl.pack(side="left")
-
-            title_lbl = tk.Label(
-                header, text=title,
-                bg=_t("BG3"), fg=_t("MUTED"),
-                font=("Courier New", 8, "bold"),
-            )
-            _tag(title_lbl, "bg3", "muted")
-            title_lbl.pack(side="left", pady=4)
-
-            body = tk.Frame(inner, bg=_t("BG2"))
-            _tag(body, "bg2")
-            if expanded:
-                body.pack(after=header, fill="x", padx=6, pady=(0, 2))
-            else:
-                body.pack_forget()
-
-            def toggle(_evt=None, _body=body, _header=header, _arrow=arrow_lbl, _s=state):
-                _s["open"] = not _s["open"]
-                if _s["open"]:
-                    _body.pack(after=_header, fill="x", padx=6, pady=(0, 2))
-                    _arrow.config(text="▼")
-                else:
-                    _body.pack_forget()
-                    _arrow.config(text="▶")
-                inner.update_idletasks()
-                ic.configure(scrollregion=ic.bbox("all"))
-
-            for w in (header, arrow_lbl, title_lbl):
-                w.bind("<Button-1>", toggle)
-
-            return body, toggle
+        inner = QWidget()
+        inner.setStyleSheet(f"background:{_t('BG2')};")
+        self._left_inner = inner
+        inner_v = QVBoxLayout(inner)
+        inner_v.setContentsMargins(0, 0, 0, 0)
+        inner_v.setSpacing(0)
 
         # ── MODE ──────────────────────────────────────────────────────────────
-        sec_mode, _ = accordion("MODE", expanded=True)
-        self._mode = tk.StringVar(value="scalp")
+        sec_mode = _Accordion("MODE", expanded=True)
+        self._mode_grp = QButtonGroup(self)
         for val, lbl_txt, desc in [
             ("swing",  "SWING",  "M5 entry · H4 HTF"),
             ("scalp",  "SCALP",  "M1 entry · M15 HTF"),
             ("funded", "FUNDED", "Prop-firm · DD-guarded"),
         ]:
-            row = tk.Frame(sec_mode, bg=_t("BG2"))
-            _tag(row, "bg2")
-            row.pack(fill="x", padx=10, pady=2)
-            rb = tk.Radiobutton(row, text=lbl_txt, variable=self._mode, value=val,
-                                bg=_t("BG2"), fg=_t("TEXT"), selectcolor=_t("BG3"),
-                                activebackground=_t("BG2"), activeforeground=_t("ACCENT"),
-                                font=("Courier New", 9, "bold"), indicatoron=True,
-                                bd=0, relief="flat",
-                                command=self._on_mode_change)
-            _tag(rb, "radio_w")
-            rb.pack(side="left")
-            desc_lbl = tk.Label(row, text=desc, bg=_t("BG2"), fg=_t("MUTED"),
-                                font=FONT_TINY)
-            _tag(desc_lbl, "bg2", "muted")
-            desc_lbl.pack(side="left", padx=6)
+            row_w = QWidget()
+            row_w.setStyleSheet(f"background:{_t('BG2')};")
+            row_h = QHBoxLayout(row_w)
+            row_h.setContentsMargins(10, 2, 10, 2)
+            rb = QRadioButton(lbl_txt)
+            rb.setFont(qfont(9, bold=True))
+            rb.setStyleSheet(f"color:{_t('TEXT')};background:transparent;")
+            rb.setProperty("mode_val", val)
+            rb.setChecked(val == "scalp")
+            rb.toggled.connect(lambda checked, v=val: checked and self._on_mode_change(v))
+            self._mode_grp.addButton(rb)
+            row_h.addWidget(rb)
+            d_lbl = QLabel(desc)
+            d_lbl.setFont(qfont(7))
+            d_lbl.setStyleSheet(f"color:{_t('MUTED')};background:transparent;padding:0 6px;")
+            row_h.addWidget(d_lbl)
+            row_h.addStretch()
+            sec_mode.add_widget(row_w)
+        inner_v.addWidget(sec_mode)
 
         # ── RISK ──────────────────────────────────────────────────────────────
-        sec_risk, _ = accordion("RISK  PER  TRADE", expanded=True)
-        self._risk_var = tk.DoubleVar(value=0.75)
-        rrow = tk.Frame(sec_risk, bg=_t("BG2"))
-        _tag(rrow, "bg2")
-        rrow.pack(fill="x", padx=10, pady=(4, 0))
-        self._risk_lbl = tk.Label(rrow, text="0.75%", bg=_t("BG2"),
-                                  fg=_t("ACCENT"), font=("Courier New", 14, "bold"), width=7)
-        _tag(self._risk_lbl, "bg2", "accent")
-        self._risk_lbl.pack(side="right")
-        rlbl = tk.Label(rrow, text="Risk/trade:", bg=_t("BG2"), fg=_t("TEXT2"),
-                        font=FONT_LABEL)
-        _tag(rlbl, "bg2", "text2")
-        rlbl.pack(side="left")
-        risk_scale = tk.Scale(sec_risk, from_=0.1, to=3.0, resolution=0.05,
-                              orient="horizontal", variable=self._risk_var,
-                              bg=_t("BG2"), fg=_t("TEXT"), troughcolor=_t("BG3"),
-                              highlightthickness=0, bd=0, showvalue=False, length=256,
-                              command=lambda v: self._risk_lbl.config(text=f"{float(v):.2f}%"))
-        _tag(risk_scale, "scale_w")
-        risk_scale.pack(padx=10, pady=(2, 4))
+        sec_risk = _Accordion("RISK  PER  TRADE", expanded=True)
+        rrow_w = QWidget()
+        rrow_w.setStyleSheet(f"background:{_t('BG2')};")
+        rrow_h = QHBoxLayout(rrow_w)
+        rrow_h.setContentsMargins(10, 4, 10, 0)
+        risk_title_lbl = QLabel("Risk/trade:")
+        risk_title_lbl.setFont(qfont(9))
+        risk_title_lbl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+        rrow_h.addWidget(risk_title_lbl)
+        rrow_h.addStretch()
+        self._risk_lbl = QLabel("0.75%")
+        self._risk_lbl.setFont(qfont(14, bold=True))
+        self._risk_lbl.setStyleSheet(f"color:{_t('ACCENT')};background:transparent;")
+        rrow_h.addWidget(self._risk_lbl)
+        sec_risk.add_widget(rrow_w)
 
-        # Funded drawdown info (inside risk section, shown only in funded mode)
-        self._funded_frame = tk.Frame(sec_risk, bg=_t("BG2"))
-        _tag(self._funded_frame, "bg2")
-        self._funded_frame.pack(fill="x", padx=10, pady=2)
+        risk_slide_w = QWidget()
+        risk_slide_w.setStyleSheet(f"background:{_t('BG2')};")
+        risk_slide_h = QHBoxLayout(risk_slide_w)
+        risk_slide_h.setContentsMargins(10, 2, 10, 4)
+        self._risk_slider = QSlider(Qt.Orientation.Horizontal)
+        self._risk_slider.setRange(10, 300)   # 0.10–3.00 × 0.01
+        self._risk_slider.setValue(75)         # 0.75%
+        self._risk_slider.valueChanged.connect(self._on_risk_changed)
+        risk_slide_h.addWidget(self._risk_slider)
+        sec_risk.add_widget(risk_slide_w)
+
+        # Funded drawdown info
+        self._funded_frame = QWidget()
+        self._funded_frame.setStyleSheet(f"background:{_t('BG2')};")
+        ff_v = QVBoxLayout(self._funded_frame)
+        ff_v.setContentsMargins(10, 2, 10, 2)
         funded_note = (
             "  Daily DD limit:    < 5%\n"
             "  Alltime DD limit: < 10%\n"
             "  Risk auto-set to  0.5%"
         )
-        self._funded_lbl = tk.Label(
-            self._funded_frame, text=funded_note, bg=_t("BG2"),
-            fg=_t("YELLOW"), font=FONT_TINY, justify="left", padx=4)
-        _tag(self._funded_lbl, "bg2", "yellow")
-        self._funded_lbl.pack(anchor="w")
-        self._funded_frame.pack_forget()
+        funded_note_lbl = QLabel(funded_note)
+        funded_note_lbl.setFont(qfont(7))
+        funded_note_lbl.setStyleSheet(f"color:{_t('YELLOW')};background:transparent;")
+        ff_v.addWidget(funded_note_lbl)
+        sec_risk.add_widget(self._funded_frame)
+        self._funded_frame.hide()
+        inner_v.addWidget(sec_risk)
 
         # ── EXECUTION ─────────────────────────────────────────────────────────
-        sec_exec, _ = accordion("EXECUTION", expanded=True)
-        self._autoex = tk.BooleanVar(value=False)
-        chk = tk.Checkbutton(sec_exec, text="Auto-execute live orders",
-                             variable=self._autoex, bg=_t("BG2"), fg=_t("TEXT"),
-                             selectcolor=_t("BG3"), activebackground=_t("BG2"),
-                             activeforeground=_t("ACCENT"), font=FONT_LABEL)
-        _tag(chk, "check_w")
-        chk.pack(anchor="w", padx=12, pady=(6, 2))
+        sec_exec = _Accordion("EXECUTION", expanded=True)
+        self._autoex_chk = QCheckBox("Auto-execute live orders")
+        self._autoex_chk.setFont(qfont(9))
+        self._autoex_chk.setStyleSheet(
+            f"color:{_t('TEXT')};background:transparent;padding:6px 12px 2px 12px;")
+        sec_exec.add_widget(self._autoex_chk)
 
-        # ── Session mode (3-state cycle) ──────────────────────────────────────
-        # Cycles: LONDON_NY → ALL_SESSIONS → 24HR → LONDON_NY …
-        # Applies universally to all 3 trading modes (swing, scalp, funded).
-        self._session_mode = "LONDON_NY"   # "LONDON_NY" | "ALL_SESSIONS" | "24HR"
+        sf_row_w = QWidget()
+        sf_row_w.setStyleSheet(f"background:{_t('BG2')};")
+        sf_row_h = QHBoxLayout(sf_row_w)
+        sf_row_h.setContentsMargins(10, 2, 10, 6)
+        sf_row_h.setSpacing(6)
+        sf_lbl = QLabel("Session:")
+        sf_lbl.setFont(qfont(9))
+        sf_lbl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+        sf_row_h.addWidget(sf_lbl)
 
-        sf_row = tk.Frame(sec_exec, bg=_t("BG2"))
-        _tag(sf_row, "bg2")
-        sf_row.pack(fill="x", padx=10, pady=(2, 6))
+        self._sf_btn = QPushButton("LONDON/NY")
+        self._sf_btn.setFont(qfont(8, bold=True))
+        self._sf_btn.setStyleSheet(
+            f"background:{_t('GREEN')};color:{_t('BG')};border:none;padding:3px 8px;")
+        self._sf_btn.clicked.connect(self._cycle_session_mode)
+        sf_row_h.addWidget(self._sf_btn)
 
-        sf_lbl = tk.Label(sf_row, text="Session:", bg=_t("BG2"),
-                          fg=_t("TEXT2"), font=FONT_LABEL)
-        _tag(sf_lbl, "bg2", "text2")
-        sf_lbl.pack(side="left")
-
-        self._sf_btn = tk.Button(
-            sf_row,
-            text="LONDON/NY",
-            bg=_t("GREEN"), fg=_t("BG"),
-            font=("Courier New", 8, "bold"),
-            relief="flat", padx=8, pady=3,
-            cursor="hand2", bd=0,
-            command=self._cycle_session_mode,
-        )
-        _tag(self._sf_btn, "btn_normal")
-        self._sf_btn.pack(side="left", padx=(6, 4))
-
-        # ── Broker switcher button ────────────────────────────────────────────
         _abp = active_profile()
-        self._broker_btn = tk.Button(
-            sf_row,
-            text="⚡ " + _abp.name.upper(),
-            bg=_abp.color, fg=_t("BG"),
-            font=("Courier New", 8, "bold"),
-            relief="flat", padx=10, pady=3,
-            cursor="hand2", bd=0,
-            command=self._open_broker_switcher,
-        )
-        self._broker_btn.pack(side="left", padx=(8, 2))
-        self._broker_name_lbl = tk.Label(
-            sf_row,
-            text="",
-            bg=_t("BG2"), fg=_abp.color,
-            font=("Courier New", 7),
-        )
-        self._broker_name_lbl.pack(side="left")
+        self._broker_btn = QPushButton("⚡ " + _abp.name.upper())
+        self._broker_btn.setFont(qfont(8, bold=True))
+        self._broker_btn.setStyleSheet(
+            f"background:{_abp.color};color:{_t('BG')};border:none;padding:3px 10px;")
+        self._broker_btn.clicked.connect(self._open_broker_switcher)
+        sf_row_h.addWidget(self._broker_btn)
 
-        sf_hint = tk.Label(
-            sf_row,
-            text="Mon–Fri 06–22 UTC",
-            bg=_t("BG2"), fg=_t("MUTED"), font=FONT_TINY,
-        )
-        _tag(sf_hint, "bg2", "muted")
-        sf_hint.pack(side="left")
+        sf_hint = QLabel("Mon–Fri 06–22 UTC")
+        sf_hint.setFont(qfont(7))
+        sf_hint.setStyleSheet(f"color:{_t('MUTED')};background:transparent;")
+        sf_row_h.addWidget(sf_hint)
+        sf_row_h.addStretch()
+        sec_exec.add_widget(sf_row_w)
+        inner_v.addWidget(sec_exec)
 
         # ── DATA SOURCE ───────────────────────────────────────────────────────
-        sec_data, _ = accordion("DATA  SOURCE", expanded=True)
-        self._data_src = tk.StringVar(value="mt5")
-        for val, lbl_txt in [("mt5", "MT5 Live"), ("file", "File / CSV")]:
-            row = tk.Frame(sec_data, bg=_t("BG2"))
-            _tag(row, "bg2")
-            row.pack(fill="x", padx=10, pady=2)
-            rb = tk.Radiobutton(row, text=lbl_txt, variable=self._data_src, value=val,
-                                bg=_t("BG2"), fg=_t("TEXT"), selectcolor=_t("BG3"),
-                                activebackground=_t("BG2"), activeforeground=_t("ACCENT"),
-                                font=FONT_LABEL, indicatoron=True, bd=0, relief="flat",
-                                command=self._on_datasrc_change)
-            _tag(rb, "radio_w")
-            rb.pack(side="left")
+        sec_data = _Accordion("DATA  SOURCE", expanded=True)
+        self._data_src_grp = QButtonGroup(self)
+        for val, lbl_txt in [("local","Local Store"),("mt5","MT5 Live"),("file","File / CSV")]:
+            dsrow_w = QWidget()
+            dsrow_w.setStyleSheet(f"background:{_t('BG2')};")
+            dsrow_h = QHBoxLayout(dsrow_w)
+            dsrow_h.setContentsMargins(10, 2, 10, 2)
+            rb = QRadioButton(lbl_txt)
+            rb.setFont(qfont(9))
+            rb.setStyleSheet(f"color:{_t('TEXT')};background:transparent;")
+            rb.setProperty("src_val", val)
+            rb.setChecked(val == "local")
+            rb.toggled.connect(lambda checked, v=val: checked and self._on_datasrc_change(v))
+            self._data_src_grp.addButton(rb)
+            dsrow_h.addWidget(rb)
+            dsrow_h.addStretch()
+            sec_data.add_widget(dsrow_w)
 
-        self._file_row = tk.Frame(sec_data, bg=_t("BG2"))
-        _tag(self._file_row, "bg2")
-        self._file_row.pack(fill="x", padx=10, pady=2)
-        self._data_dir_var = tk.StringVar(value="")
-        dir_entry = tk.Entry(self._file_row, textvariable=self._data_dir_var,
-                             bg=_t("BG3"), fg=_t("TEXT2"), font=FONT_TINY,
-                             relief="flat", width=20, state="readonly",
-                             readonlybackground=_t("BG3"),
-                             highlightthickness=1,
-                             highlightbackground=_t("BORDER"))
-        _tag(dir_entry, "entry_w")
-        dir_entry.pack(side="left", fill="x", expand=True)
-        browse_btn = tk.Button(self._file_row, text="Browse",
-                               bg=_t("BG3"), fg=_t("ACCENT2"),
-                               relief="flat", font=FONT_TINY, cursor="hand2",
-                               command=self._browse_data_dir)
-        _tag(browse_btn, "btn_normal")
-        browse_btn.pack(side="left", padx=(4, 0))
-        self._file_row.pack_forget()
+        self._file_row = QWidget()
+        self._file_row.setStyleSheet(f"background:{_t('BG2')};")
+        fr_h = QHBoxLayout(self._file_row)
+        fr_h.setContentsMargins(10, 2, 10, 2)
+        self._data_dir_edit = QLineEdit()
+        self._data_dir_edit.setReadOnly(True)
+        self._data_dir_edit.setFont(qfont(7))
+        self._data_dir_edit.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('TEXT2')};border:1px solid {_t('BORDER')};")
+        fr_h.addWidget(self._data_dir_edit, 1)
+        browse_btn = QPushButton("Browse")
+        browse_btn.setFont(qfont(7))
+        browse_btn.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('ACCENT2')};border:none;padding:2px 6px;")
+        browse_btn.clicked.connect(self._browse_data_dir)
+        fr_h.addWidget(browse_btn)
+        sec_data.add_widget(self._file_row)
+        self._file_row.hide()
+
+        self._local_row = QWidget()
+        self._local_row.setStyleSheet(f"background:{_t('BG2')};")
+        lr_h = QHBoxLayout(self._local_row)
+        lr_h.setContentsMargins(10, 2, 10, 2)
+        self._local_store_lbl = QLabel("Store: checking…")
+        self._local_store_lbl.setFont(qfont(7))
+        self._local_store_lbl.setStyleSheet(f"color:{_t('MUTED')};background:transparent;")
+        lr_h.addWidget(self._local_store_lbl, 1)
+        sync_btn = QPushButton("Sync")
+        sync_btn.setFont(qfont(7))
+        sync_btn.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('ACCENT2')};border:none;padding:2px 6px;")
+        sync_btn.clicked.connect(self._sync_local_store)
+        lr_h.addWidget(sync_btn)
+        boot_btn = QPushButton("Bootstrap")
+        boot_btn.setFont(qfont(7))
+        boot_btn.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('ACCENT2')};border:none;padding:2px 6px;")
+        boot_btn.clicked.connect(self._bootstrap_local_store)
+        lr_h.addWidget(boot_btn)
+        sec_data.add_widget(self._local_row)
+        inner_v.addWidget(sec_data)
 
         # ── CONTROL ───────────────────────────────────────────────────────────
-        sec_ctrl, _ = accordion("CONTROL", expanded=True)
-        self._btn_live = self._btn(sec_ctrl, "▶  START LIVE",   _t("GREEN"),   self._start_live)
-        self._btn_bt   = self._btn(sec_ctrl, "⏮  RUN BACKTEST", _t("ACCENT2"), self._start_backtest)
-        self._btn_stop = self._btn(sec_ctrl, "■  STOP",          _t("RED"),     self._stop)
-        self._btn_reset_session = self._btn(sec_ctrl, "↺  RESET SESSION", _t("YELLOW"), self._reset_session_data)
-        self._btn_clr_cache = self._btn(sec_ctrl, "🗑  CLEAR DATA CACHE", _t("MUTED"),
-                                        self._clear_bt_cache)
-        # ── Fixed profit mode — custom USD target ─────────────────────────────
-        self._fixed10_var = tk.BooleanVar(value=False)
-        self._fixed10_lbl = tk.Label(
-            sec_ctrl, text="◻  FIXED PROFIT TARGET MODE", bg=_t("BG2"),
-            fg=_t("MUTED"), font=("Courier New", 8, "bold"),
-            cursor="hand2", padx=10, anchor="w",
-        )
-        _tag(self._fixed10_lbl, "bg2")
-        self._fixed10_lbl.bind("<Button-1>", lambda e: self._on_fixed10_toggle())
+        sec_ctrl = _Accordion("CONTROL", expanded=True)
 
-        # Custom profit target amount
-        fp_row = tk.Frame(sec_ctrl, bg=_t("BG2"))
-        _tag(fp_row, "bg2")
-        fp_lbl = tk.Label(fp_row, text="  Target ($):", bg=_t("BG2"),
-                          fg=_t("TEXT2"), font=FONT_LABEL, width=12, anchor="w")
-        _tag(fp_lbl, "bg2", "text2")
-        fp_lbl.pack(side="left")
-        self._profit_target_var = tk.StringVar(value="10")
-        fp_entry = tk.Entry(fp_row, textvariable=self._profit_target_var,
-                            bg=_t("BG3"), fg=_t("TEXT"), font=FONT_LABEL,
-                            width=8, bd=0, insertbackground=_t("TEXT"))
-        _tag(fp_entry, "bg3", "text")
-        fp_entry.pack(side="left", padx=(0, 8))
-
-        # ── Multi-position toggle + quantity ───────────────────────────────────
-        mp_row = tk.Frame(sec_ctrl, bg=_t("BG2"))
-        _tag(mp_row, "bg2")
-        self._multi_pos_var = tk.BooleanVar(value=False)
-        self._multi_pos_lbl = tk.Label(
-            mp_row, text="◻  MULTI-POSITION", bg=_t("BG2"),
-            fg=_t("MUTED"), font=("Courier New", 8, "bold"),
-            cursor="hand2", padx=10, anchor="w", width=20,
-        )
-        _tag(self._multi_pos_lbl, "bg2")
-        self._multi_pos_lbl.bind("<Button-1>", lambda e: self._on_multipos_toggle())
-        self._multi_pos_lbl.pack(side="left")
-        mp_qty_lbl = tk.Label(mp_row, text="Max:", bg=_t("BG2"),
-                              fg=_t("TEXT2"), font=FONT_LABEL, anchor="w")
-        _tag(mp_qty_lbl, "bg2", "text2")
-        mp_qty_lbl.pack(side="left")
-        self._multi_pos_qty = tk.StringVar(value="3")
-        mp_qty_entry = tk.Entry(mp_row, textvariable=self._multi_pos_qty,
-                                bg=_t("BG3"), fg=_t("TEXT"), font=FONT_LABEL,
-                                width=4, bd=0, insertbackground=_t("TEXT"))
-        _tag(mp_qty_entry, "bg3", "text")
-        mp_qty_entry.pack(side="left", padx=4)
-
+        self._btn_live  = self._make_btn("▶  START LIVE",    "GREEN",   self._start_live)
+        self._btn_bt    = self._make_btn("⏮  RUN BACKTEST",  "ACCENT2", self._start_backtest)
+        self._btn_stop  = self._make_btn("■  STOP",           "RED",     self._stop)
+        self._btn_reset = self._make_btn("↺  RESET SESSION", "YELLOW",  self._reset_session_data)
+        self._btn_clr   = self._make_btn("🗑  CLEAR DATA CACHE","MUTED", self._clear_bt_cache)
+        self._btn_stop.setEnabled(False)
         for b in [self._btn_live, self._btn_bt, self._btn_stop,
-                  self._btn_reset_session, self._btn_clr_cache]:
-            b.pack(fill="x", padx=10, pady=2)
-        self._fixed10_lbl.pack(fill="x", padx=10, pady=(4, 0))
-        fp_row.pack(fill="x", padx=10, pady=(2, 4))
-        mp_row.pack(fill="x", padx=10, pady=(2, 4))
-        self._btn_stop.config(state="disabled")
-        self._cache_lbl = tk.Label(sec_ctrl, text="Cache: empty", bg=_t("BG2"),
-                                   fg=_t("MUTED"), font=FONT_TINY)
-        _tag(self._cache_lbl, "bg2", "muted")
-        self._cache_lbl.pack(anchor="w", padx=14, pady=(0, 4))
+                  self._btn_reset, self._btn_clr]:
+            bw = QWidget()
+            bw.setStyleSheet(f"background:{_t('BG2')};")
+            bh = QHBoxLayout(bw)
+            bh.setContentsMargins(10, 2, 10, 2)
+            bh.addWidget(b)
+            sec_ctrl.add_widget(bw)
+
+        # Fixed profit target toggle
+        self._fixed10_on = False
+        self._fixed10_lbl = QLabel("◻  FIXED PROFIT TARGET MODE")
+        self._fixed10_lbl.setFont(qfont(8, bold=True))
+        self._fixed10_lbl.setStyleSheet(
+            f"color:{_t('MUTED')};background:{_t('BG2')};padding:4px 10px 0 10px;")
+        self._fixed10_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fixed10_lbl.mousePressEvent = lambda e: self._on_fixed10_toggle()
+        fp_container = QWidget()
+        fp_container.setStyleSheet(f"background:{_t('BG2')};")
+        fp_v = QVBoxLayout(fp_container)
+        fp_v.setContentsMargins(0,0,0,0)
+        fp_v.setSpacing(0)
+        fp_v.addWidget(self._fixed10_lbl)
+
+        fp_row_w = QWidget()
+        fp_row_w.setStyleSheet(f"background:{_t('BG2')};")
+        fp_row_h = QHBoxLayout(fp_row_w)
+        fp_row_h.setContentsMargins(10, 2, 10, 4)
+        fp_target_lbl = QLabel("Target ($):")
+        fp_target_lbl.setFont(qfont(9))
+        fp_target_lbl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+        fp_row_h.addWidget(fp_target_lbl)
+        self._profit_target_edit = QLineEdit("10")
+        self._profit_target_edit.setFixedWidth(70)
+        self._profit_target_edit.setFont(qfont(9))
+        self._profit_target_edit.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('TEXT')};border:none;padding:2px 4px;")
+        fp_row_h.addWidget(self._profit_target_edit)
+        fp_row_h.addStretch()
+        fp_v.addWidget(fp_row_w)
+        sec_ctrl.add_widget(fp_container)
+
+        # Multi-position toggle
+        self._multi_pos_on = False
+        mp_container = QWidget()
+        mp_container.setStyleSheet(f"background:{_t('BG2')};")
+        mp_row_h = QHBoxLayout(mp_container)
+        mp_row_h.setContentsMargins(10, 2, 10, 4)
+        self._multi_pos_lbl = QLabel("◻  MULTI-POSITION")
+        self._multi_pos_lbl.setFont(qfont(8, bold=True))
+        self._multi_pos_lbl.setStyleSheet(f"color:{_t('MUTED')};background:transparent;")
+        self._multi_pos_lbl.mousePressEvent = lambda e: self._on_multipos_toggle()
+        mp_row_h.addWidget(self._multi_pos_lbl)
+        mp_max_lbl = QLabel("Max:")
+        mp_max_lbl.setFont(qfont(9))
+        mp_max_lbl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+        mp_row_h.addWidget(mp_max_lbl)
+        self._multi_pos_qty_edit = QLineEdit("3")
+        self._multi_pos_qty_edit.setFixedWidth(40)
+        self._multi_pos_qty_edit.setFont(qfont(9))
+        self._multi_pos_qty_edit.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('TEXT')};border:none;padding:2px 4px;")
+        mp_row_h.addWidget(self._multi_pos_qty_edit)
+        mp_row_h.addStretch()
+        sec_ctrl.add_widget(mp_container)
+
+        self._cache_lbl = QLabel("Cache: empty")
+        self._cache_lbl.setFont(qfont(7))
+        self._cache_lbl.setStyleSheet(
+            f"color:{_t('MUTED')};background:{_t('BG2')};padding:0 14px 4px 14px;")
+        sec_ctrl.add_widget(self._cache_lbl)
+        inner_v.addWidget(sec_ctrl)
 
         # ── BACKTEST WINDOW ───────────────────────────────────────────────────
-        sec_bt, _ = accordion("BACKTEST  WINDOW", expanded=True)
-        self._bt_start = tk.StringVar(value="2025-01-01")
-        self._bt_end   = tk.StringVar(value="2025-06-01")
-        for lbl_txt, var in [("Start:", self._bt_start), ("End:", self._bt_end)]:
-            row = tk.Frame(sec_bt, bg=_t("BG2"))
-            _tag(row, "bg2")
-            row.pack(fill="x", padx=10, pady=2)
-            lbl = tk.Label(row, text=lbl_txt, bg=_t("BG2"), fg=_t("TEXT2"),
-                           font=FONT_LABEL, width=8, anchor="w")
-            _tag(lbl, "bg2", "text2")
-            lbl.pack(side="left")
-            _date_entry(row, var, var.get()).pack(side="left")
+        sec_bt = _Accordion("BACKTEST  WINDOW", expanded=True)
+        _today_str = date.today().strftime("%Y-%m-%d")
+        self._bt_start_w = _date_entry(inner, _today_str)
+        self._bt_end_w   = _date_entry(inner, _today_str)
+        for lbl_txt, de_w in [("Start:", self._bt_start_w), ("End:", self._bt_end_w)]:
+            brow_w = QWidget()
+            brow_w.setStyleSheet(f"background:{_t('BG2')};")
+            brow_h = QHBoxLayout(brow_w)
+            brow_h.setContentsMargins(10, 2, 10, 2)
+            bl = QLabel(lbl_txt)
+            bl.setFont(qfont(9))
+            bl.setFixedWidth(50)
+            bl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+            brow_h.addWidget(bl)
+            brow_h.addWidget(de_w)
+            brow_h.addStretch()
+            sec_bt.add_widget(brow_w)
+        inner_v.addWidget(sec_bt)
 
         # ── SIMULATION PARAMETERS ─────────────────────────────────────────────
         self._sim_params_open = False
-        sec_sim, _sim_toggle_raw = accordion("SIMULATION  PARAMETERS", expanded=False)
+        self._sec_sim = _Accordion("SIMULATION  PARAMETERS", expanded=False)
 
-        def _sim_toggle_tracked():
-            self._sim_params_open = not self._sim_params_open
-            _sim_toggle_raw()
+        # Balance entry
+        bal_row_w = QWidget()
+        bal_row_w.setStyleSheet(f"background:{_t('BG2')};")
+        bal_row_h = QHBoxLayout(bal_row_w)
+        bal_row_h.setContentsMargins(10, 2, 10, 2)
+        bal_lbl = QLabel("Bal $:")
+        bal_lbl.setFont(qfont(9))
+        bal_lbl.setFixedWidth(60)
+        bal_lbl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+        bal_row_h.addWidget(bal_lbl)
+        self._bal_entry = QLineEdit("10000")
+        self._bal_entry.setFont(qfont(9))
+        self._bal_entry.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('ACCENT')};border:1px solid {_t('BORDER')};padding:2px 6px;")
+        bal_row_h.addWidget(self._bal_entry)
+        self._sec_sim.add_widget(bal_row_w)
 
-        self._sim_accordion_toggle = _sim_toggle_tracked
+        # Live MT5 badge
+        self._sim_live_lbl = QLabel("⬤  Values pulled from MT5 account")
+        self._sim_live_lbl.setFont(qfont(7, bold=True))
+        self._sim_live_lbl.setStyleSheet(
+            f"color:{_t('GREEN')};background:{_t('BG2')};padding:0 10px 2px 10px;")
+        self._sim_live_lbl.hide()
+        self._sec_sim.add_widget(self._sim_live_lbl)
 
-        def _entry(parent_row, default, fg_key="ACCENT", w=12):
-            e = tk.Entry(parent_row, bg=_t("BG3"), fg=_t(fg_key),
-                         font=FONT_LABEL, insertbackground=_t("ACCENT"),
-                         relief="flat", width=w,
-                         highlightthickness=1,
-                         highlightbackground=_t("BORDER"),
-                         highlightcolor=_t(fg_key))
-            _tag(e, "entry_w")
-            e.insert(0, default)
-            return e
-
-        def _optmenu(parent_row, var, choices):
-            om = tk.OptionMenu(parent_row, var, *choices)
-            om.config(bg=_t("BG3"), fg=_t("TEXT"), relief="flat", font=FONT_LABEL,
-                      highlightthickness=0, bd=0, width=9,
-                      activebackground=_t("BORDER"), activeforeground=_t("ACCENT"))
-            om["menu"].config(bg=_t("BG3"), fg=_t("TEXT"), font=FONT_LABEL,
-                              activebackground=_t("BORDER"), activeforeground=_t("ACCENT"))
-            _tag(om, "optmenu")
-            return om
-
-        def labeled_row(parent, label_text, widget_factory):
-            row = tk.Frame(parent, bg=_t("BG2"))
-            _tag(row, "bg2")
-            row.pack(fill="x", padx=10, pady=2)
-            lbl = tk.Label(row, text=label_text, bg=_t("BG2"), fg=_t("TEXT2"),
-                           font=FONT_LABEL, width=8, anchor="w")
-            _tag(lbl, "bg2", "text2")
-            lbl.pack(side="left")
-            w = widget_factory(row)
-            if w is not None:
-                w.pack(side="left", fill="x", expand=True)
-            return row
-
-        def bal_factory(r):
-            self._bal_entry = _entry(r, "10000", "ACCENT", w=14)
-            return self._bal_entry
-        labeled_row(sec_sim, "Bal $:", bal_factory)
-
-        # Live-source indicator — shown only during live session
-        self._sim_live_row = tk.Frame(sec_sim, bg=_t("BG2"))
-        _tag(self._sim_live_row, "bg2")
-        self._sim_live_row.pack(fill="x", padx=10, pady=(0, 2))
-        self._sim_live_lbl = tk.Label(
-            self._sim_live_row,
-            text="⬤  Values pulled from MT5 account",
-            bg=_t("BG2"), fg=_t("GREEN"),
-            font=("Courier New", 7, "bold"), anchor="w",
-        )
-        _tag(self._sim_live_lbl, "bg2")
-        self._sim_live_lbl.pack(anchor="w")
-        self._sim_live_row.pack_forget()   # hidden until live connect
-
+        # Leverage
         _PEPPER_LEV = {
-            "XAUUSD": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:300", "1:400", "1:500"],
-            "BTCUSD": ["1:2",  "1:5",  "1:10"],
-            "EURUSD": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:500"],
-            "USDJPY": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:500"],
-            "GBPUSD": ["1:10", "1:20", "1:50", "1:100", "1:200", "1:500"],
+            "XAUUSD": ["1:10","1:20","1:50","1:100","1:200","1:300","1:400","1:500"],
+            "BTCUSD": ["1:2","1:5","1:10"],
+            "EURUSD": ["1:10","1:20","1:50","1:100","1:200","1:500"],
+            "USDJPY": ["1:10","1:20","1:50","1:100","1:200","1:500"],
+            "GBPUSD": ["1:10","1:20","1:50","1:100","1:200","1:500"],
         }
         _PEPPER_LEV_DEFAULT = {
-            "XAUUSD": "1:200",
-            "BTCUSD": "1:5",
-            "EURUSD": "1:100",
-            "USDJPY": "1:100",
-            "GBPUSD": "1:100",
+            "XAUUSD":"1:200","BTCUSD":"1:5","EURUSD":"1:100","USDJPY":"1:100","GBPUSD":"1:100",
         }
+        self._PEPPER_LEV         = _PEPPER_LEV
+        self._PEPPER_LEV_DEFAULT = _PEPPER_LEV_DEFAULT
+        lev_row_w = QWidget()
+        lev_row_w.setStyleSheet(f"background:{_t('BG2')};")
+        lev_row_h = QHBoxLayout(lev_row_w)
+        lev_row_h.setContentsMargins(10, 2, 10, 2)
+        lev_lbl = QLabel("Leverage:")
+        lev_lbl.setFont(qfont(9))
+        lev_lbl.setFixedWidth(60)
+        lev_lbl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+        lev_row_h.addWidget(lev_lbl)
+        self._lev_combo = QComboBox()
+        self._lev_combo.addItems(_PEPPER_LEV["XAUUSD"])
+        self._lev_combo.setCurrentText("1:200")
+        self._lev_combo.setFont(qfont(9))
+        self._lev_combo.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('TEXT')};border:1px solid {_t('BORDER')};")
+        lev_row_h.addWidget(self._lev_combo)
+        lev_row_h.addStretch()
+        self._sec_sim.add_widget(lev_row_w)
 
-        self._lev_var  = tk.StringVar(value="1:100")
-        self._lev_menu = None
+        lev_note = QLabel("  Pepperstone: metals 1:200 · forex 1:500 · crypto 1:10")
+        lev_note.setFont(qfont(7))
+        lev_note.setStyleSheet(
+            f"color:{_t('MUTED')};background:{_t('BG2')};padding:0 10px 2px 10px;")
+        self._sec_sim.add_widget(lev_note)
 
-        def _rebuild_lev_menu(sym: str):
-            choices = _PEPPER_LEV.get(sym, _PEPPER_LEV["XAUUSD"])
-            default = _PEPPER_LEV_DEFAULT.get(sym, "1:100")
-            self._lev_var.set(default)
-            if self._lev_menu is not None:
-                menu = self._lev_menu["menu"]
-                menu.delete(0, "end")
-                for c in choices:
-                    menu.add_command(label=c,
-                                     command=lambda v=c: self._lev_var.set(v))
-
-        self._rebuild_lev_menu = _rebuild_lev_menu
-
-        def _lev_factory(r):
-            init_sym     = self._symbol_var.get()
-            init_choices = _PEPPER_LEV.get(init_sym, _PEPPER_LEV["XAUUSD"])
-            om = _optmenu(r, self._lev_var, init_choices)
-            self._lev_menu = om
-            return om
-
-        labeled_row(sec_sim, "Leverage:", _lev_factory)
-
-        lev_note = tk.Label(sec_sim,
-                            text="  Pepperstone: metals 1:200 · forex 1:500 · crypto 1:10",
-                            bg=_t("BG2"), fg=_t("MUTED"), font=FONT_TINY, anchor="w")
-        _tag(lev_note, "bg2", "muted")
-        lev_note.pack(fill="x", padx=10, pady=(0, 2))
-
-        self._tp_var = tk.StringVar(value="Trail")
-        labeled_row(sec_sim, "TP target:", lambda r: _optmenu(r, self._tp_var,
-                    ["Trail", "TP1", "TP2", "TP3"]))
+        tp_row_w = QWidget()
+        tp_row_w.setStyleSheet(f"background:{_t('BG2')};")
+        tp_row_h = QHBoxLayout(tp_row_w)
+        tp_row_h.setContentsMargins(10, 2, 10, 2)
+        tp_row_lbl = QLabel("TP target:")
+        tp_row_lbl.setFont(qfont(9))
+        tp_row_lbl.setFixedWidth(60)
+        tp_row_lbl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+        tp_row_h.addWidget(tp_row_lbl)
+        self._tp_combo = QComboBox()
+        self._tp_combo.addItems(["Trail","TP1","TP2","TP3"])
+        self._tp_combo.setFont(qfont(9))
+        self._tp_combo.setStyleSheet(
+            f"background:{_t('BG3')};color:{_t('TEXT')};border:1px solid {_t('BORDER')};")
+        tp_row_h.addWidget(self._tp_combo)
+        tp_row_h.addStretch()
+        self._sec_sim.add_widget(tp_row_w)
+        inner_v.addWidget(self._sec_sim)
 
         # ── WIN RATE ASSUMPTION ───────────────────────────────────────────────
-        sec_wr, _ = accordion("WIN  RATE  ASSUMPTION", expanded=False)
-        wr_row = tk.Frame(sec_wr, bg=_t("BG2"))
-        _tag(wr_row, "bg2")
-        wr_row.pack(fill="x", padx=10, pady=(4, 0))
-        wr_lbl = tk.Label(wr_row, text="Assumed WR:", bg=_t("BG2"), fg=_t("TEXT2"),
-                          font=FONT_LABEL)
-        _tag(wr_lbl, "bg2", "text2")
-        wr_lbl.pack(side="left")
-        self._wr_var = tk.IntVar(value=55)
-        self._wr_lbl = tk.Label(wr_row, text="55%", bg=_t("BG2"),
-                                fg=_t("ACCENT2"), font=("Courier New", 10, "bold"), width=5)
-        _tag(self._wr_lbl, "bg2", "accent2")
-        self._wr_lbl.pack(side="right")
-        wr_scale = tk.Scale(sec_wr, from_=30, to=80, resolution=5,
-                            orient="horizontal", variable=self._wr_var,
-                            bg=_t("BG2"), fg=_t("TEXT"), troughcolor=_t("BG3"),
-                            highlightthickness=0, bd=0, showvalue=False, length=256,
-                            command=lambda v: self._wr_lbl.config(text=f"{int(float(v))}%"))
-        _tag(wr_scale, "scale_w")
-        wr_scale.pack(padx=10, pady=(2, 4))
+        sec_wr = _Accordion("WIN  RATE  ASSUMPTION", expanded=False)
+        wr_row_w = QWidget()
+        wr_row_w.setStyleSheet(f"background:{_t('BG2')};")
+        wr_row_h = QHBoxLayout(wr_row_w)
+        wr_row_h.setContentsMargins(10, 4, 10, 0)
+        wr_title = QLabel("Assumed WR:")
+        wr_title.setFont(qfont(9))
+        wr_title.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+        wr_row_h.addWidget(wr_title)
+        wr_row_h.addStretch()
+        self._wr_lbl = QLabel("55%")
+        self._wr_lbl.setFont(qfont(10, bold=True))
+        self._wr_lbl.setStyleSheet(f"color:{_t('ACCENT2')};background:transparent;")
+        wr_row_h.addWidget(self._wr_lbl)
+        sec_wr.add_widget(wr_row_w)
+
+        wr_slide_w = QWidget()
+        wr_slide_w.setStyleSheet(f"background:{_t('BG2')};")
+        wr_slide_h = QHBoxLayout(wr_slide_w)
+        wr_slide_h.setContentsMargins(10, 2, 10, 4)
+        self._wr_slider = QSlider(Qt.Orientation.Horizontal)
+        self._wr_slider.setRange(30, 80)
+        self._wr_slider.setSingleStep(5)
+        self._wr_slider.setValue(55)
+        self._wr_slider.valueChanged.connect(
+            lambda v: self._wr_lbl.setText(f"{v}%"))
+        wr_slide_h.addWidget(self._wr_slider)
+        sec_wr.add_widget(wr_slide_w)
+        inner_v.addWidget(sec_wr)
 
         # ── TRAILING STOP ─────────────────────────────────────────────────────
-        sec_trail, _ = accordion("TRAILING  STOP  (pts)", expanded=False)
+        sec_trail = _Accordion("TRAILING  STOP  (pts)", expanded=False)
+        self._trail_entries: Dict[str, QLineEdit] = {}
         for lbl_txt, attr, default, hint in [
-            ("Gap:", "_trail_gap", "500", "distance"),
-            ("Act:", "_trail_act", "100", "activation"),
+            ("Gap:",     "_trail_gap",     "500",  "distance"),
+            ("Act:",     "_trail_act",     "100",  "activation"),
+            ("TP Hard:", "_tp_hard_entry", "2500", "hard ceiling TP"),
         ]:
-            row = tk.Frame(sec_trail, bg=_t("BG2"))
-            _tag(row, "bg2")
-            row.pack(fill="x", padx=10, pady=2)
-            l = tk.Label(row, text=lbl_txt, bg=_t("BG2"), fg=_t("TEXT2"),
-                         font=FONT_LABEL, width=8, anchor="w")
-            _tag(l, "bg2", "text2")
-            l.pack(side="left")
-            e = _entry(row, default, "ACCENT2", w=7)
-            e.pack(side="left")
-            h = tk.Label(row, text=hint, bg=_t("BG2"), fg=_t("MUTED"), font=FONT_TINY)
-            _tag(h, "bg2", "muted")
-            h.pack(side="left", padx=4)
-            setattr(self, attr, e)
+            tr_row_w = QWidget()
+            tr_row_w.setStyleSheet(f"background:{_t('BG2')};")
+            tr_row_h = QHBoxLayout(tr_row_w)
+            tr_row_h.setContentsMargins(10, 2, 10, 2)
+            tl = QLabel(lbl_txt)
+            tl.setFont(qfont(9))
+            tl.setFixedWidth(65)
+            tl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+            tr_row_h.addWidget(tl)
+            te = QLineEdit(default)
+            te.setFixedWidth(60)
+            te.setFont(qfont(9))
+            te.setStyleSheet(
+                f"background:{_t('BG3')};color:{_t('ACCENT2')};"
+                f"border:1px solid {_t('BORDER')};padding:2px 4px;")
+            tr_row_h.addWidget(te)
+            th = QLabel(hint)
+            th.setFont(qfont(7))
+            th.setStyleSheet(f"color:{_t('MUTED')};background:transparent;padding:0 4px;")
+            tr_row_h.addWidget(th)
+            tr_row_h.addStretch()
+            setattr(self, attr, te)
+            sec_trail.add_widget(tr_row_w)
+        inner_v.addWidget(sec_trail)
 
         # ── LARGE ACCOUNT NOTE ────────────────────────────────────────────────
-        sec_note, _ = accordion("LARGE  ACCOUNT  NOTE", expanded=False)
-        note = (
+        sec_note = _Accordion("LARGE  ACCOUNT  NOTE", expanded=False)
+        note_text = (
             "Accounts > $1M:\n"
             "  • Check broker lot limits\n"
             "  • Use 0.25–0.5% risk\n"
             "  • Split across sub-accounts\n"
             "  • Lot sizing scales automatically"
         )
-        note_lbl = tk.Label(sec_note, text=note, bg=_t("BG2"), fg=_t("MUTED"),
-                            font=FONT_TINY, justify="left", wraplength=256,
-                            padx=12, pady=4)
-        _tag(note_lbl, "bg2", "muted")
-        note_lbl.pack(anchor="w")
+        note_lbl = QLabel(note_text)
+        note_lbl.setFont(qfont(7))
+        note_lbl.setStyleSheet(
+            f"color:{_t('MUTED')};background:{_t('BG2')};padding:4px 12px;")
+        note_lbl.setWordWrap(True)
+        sec_note.add_widget(note_lbl)
+        inner_v.addWidget(sec_note)
 
-        self._status_var = tk.StringVar(value="IDLE")
-        self._status_lbl = tk.Label(inner, textvariable=self._status_var,
-                                    bg=_t("BG2"), fg=_t("MUTED"), font=FONT_LABEL)
-        _tag(self._status_lbl, "bg2", "muted")
-        self._status_lbl.pack(pady=8)
+        # Status label
+        self._status_lbl = QLabel("IDLE")
+        self._status_lbl.setFont(qfont(9))
+        self._status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status_lbl.setStyleSheet(
+            f"color:{_t('MUTED')};background:{_t('BG2')};padding:8px;")
+        self._status_lbl.setWordWrap(True)
+        inner_v.addWidget(self._status_lbl)
+        inner_v.addStretch()
 
-    # ─────────────────────────────────────────────────────────────────────────
-    #  RIGHT PANEL
-    # ─────────────────────────────────────────────────────────────────────────
-
-    def _build_right(self, parent):
-        rf = tk.Frame(parent, bg=_t("BG2"), width=230)
-        _tag(rf, "bg2")
-        rf.pack(side="right", fill="y", padx=(0, 10), pady=10)
-        rf.pack_propagate(False)
-
-        rc = tk.Canvas(rf, bg=_t("BG2"), highlightthickness=0)
-        _tag(rc, "canvas_bg2")
-        rsb = tk.Scrollbar(rf, orient="vertical", command=rc.yview)
-        _tag(rsb, "scrollbar")
-        self._right_inner = tk.Frame(rc, bg=_t("BG2"))
-        _tag(self._right_inner, "bg2")
-        self._right_inner.bind("<Configure>",
-            lambda e: rc.configure(scrollregion=rc.bbox("all")))
-        _right_win = rc.create_window((0, 0), window=self._right_inner, anchor="nw")
-        rc.configure(yscrollcommand=rsb.set)
-        rc.bind("<Configure>",
-            lambda e: rc.itemconfigure(_right_win, width=e.width))
-        rc.pack(side="left", fill="both", expand=True)
-        rsb.pack(side="right", fill="y")
-
-        def _on_mw(event):
-            delta = -1 if (getattr(event, "num", 0) == 5 or
-                           getattr(event, "delta", 1) < 0) else 1
-            rc.yview_scroll(-delta, "units")
-        for widget in (rc, self._right_inner):
-            widget.bind("<MouseWheel>", _on_mw)
-            widget.bind("<Button-4>",   _on_mw)
-            widget.bind("<Button-5>",   _on_mw)
-
-        inner = self._right_inner
-
-        def accordion(title: str, expanded: bool = True):
-            state  = {"open": expanded}
-            header = tk.Frame(inner, bg=_t("BG3"), cursor="hand2")
-            _tag(header, "bg3")
-            header.pack(fill="x", padx=6, pady=(6, 0))
-
-            arrow_lbl = tk.Label(
-                header,
-                text="▼" if expanded else "▶",
-                bg=_t("BG3"), fg=_t("ACCENT"),
-                font=("Courier New", 8, "bold"), padx=4,
-            )
-            _tag(arrow_lbl, "bg3", "accent")
-            arrow_lbl.pack(side="left")
-
-            title_lbl = tk.Label(
-                header, text=title,
-                bg=_t("BG3"), fg=_t("MUTED"),
-                font=("Courier New", 8, "bold"),
-            )
-            _tag(title_lbl, "bg3", "muted")
-            title_lbl.pack(side="left", pady=4)
-
-            body = tk.Frame(inner, bg=_t("BG2"))
-            _tag(body, "bg2")
-            if expanded:
-                body.pack(after=header, fill="x", padx=6, pady=(0, 2))
-            else:
-                body.pack_forget()
-
-            def toggle(_evt=None, _body=body, _header=header, _arrow=arrow_lbl, _s=state):
-                _s["open"] = not _s["open"]
-                if _s["open"]:
-                    _body.pack(after=_header, fill="x", padx=6, pady=(0, 2))
-                    _arrow.config(text="▼")
-                else:
-                    _body.pack_forget()
-                    _arrow.config(text="▶")
-                inner.update_idletasks()
-                rc.configure(scrollregion=rc.bbox("all"))
-
-            for w in (header, arrow_lbl, title_lbl):
-                w.bind("<Button-1>", toggle)
-
-            return body, toggle
-
-        def stat(parent, label, var, col=None, fs=18):
-            f = tk.Frame(parent, bg=_t("BG3"))
-            _tag(f, "stat_box")
-            f.pack(fill="x", padx=10, pady=4)
-            l1 = tk.Label(f, text=label, bg=_t("BG3"), fg=_t("MUTED"), font=FONT_TINY)
-            _tag(l1, "stat_box", "muted")
-            l1.pack(anchor="w", padx=8, pady=(5, 0))
-            l2 = tk.Label(f, textvariable=var, bg=_t("BG3"),
-                          fg=col or _t("TEXT"),
-                          font=("Courier New", fs, "bold"))
-            _tag(l2, "stat_box")
-            l2.pack(anchor="w", padx=8, pady=(0, 5))
-            return l2
-
-        # ── SIGNAL STATS ──────────────────────────────────────────────────────
-        sec_sig_stats, _ = accordion("SIGNAL  STATS", expanded=True)
-        self._v_cycles  = tk.StringVar(value="0")
-        self._v_signals = tk.StringVar(value="0")
-        self._v_mode    = tk.StringVar(value="SCALP")
-        stat(sec_sig_stats, "CYCLES SCANNED", self._v_cycles,  _t("ACCENT2"))
-        stat(sec_sig_stats, "SIGNALS FIRED",  self._v_signals, _t("ACCENT"))
-        stat(sec_sig_stats, "MODE",           self._v_mode,    _t("TEXT"), fs=14)
-
-        # ── TRADE STATS ───────────────────────────────────────────────────────
-        sec_trade_stats, _ = accordion("TRADE  STATS", expanded=True)
-        self._v_trades = tk.StringVar(value="0")
-        self._v_wr     = tk.StringVar(value="—")
-        stat(sec_trade_stats, "REAL TRADES",  self._v_trades, _t("YELLOW"))
-        stat(sec_trade_stats, "WIN RATE",     self._v_wr,     _t("GREEN"))
-
-        # ── FUNDED DRAWDOWN ───────────────────────────────────────────────────
-        sec_dd, _ = accordion("FUNDED  DRAWDOWN", expanded=True)
-        self._funded_gauge_frame = tk.Frame(sec_dd, bg=_t("BG3"))
-        _tag(self._funded_gauge_frame, "stat_box")
-        self._funded_gauge_frame.pack(fill="x", padx=10, pady=4)
-
-        self._v_daily_dd   = tk.StringVar(value="—")
-        self._v_alltime_dd = tk.StringVar(value="—")
-        self._v_dd_status  = tk.StringVar(value="OK")
-
-        for lbl_txt, var, col in [
-            ("DAILY DD",   self._v_daily_dd,   _t("YELLOW")),
-            ("ALLTIME DD", self._v_alltime_dd,  _t("RED")),
-            ("STATUS",     self._v_dd_status,   _t("GREEN")),
-        ]:
-            row = tk.Frame(self._funded_gauge_frame, bg=_t("BG3"))
-            _tag(row, "stat_box")
-            row.pack(fill="x", padx=8, pady=2)
-            l1 = tk.Label(row, text=lbl_txt, bg=_t("BG3"), fg=_t("MUTED"),
-                          font=FONT_TINY, width=12, anchor="w")
-            _tag(l1, "stat_box", "muted")
-            l1.pack(side="left")
-            l2 = tk.Label(row, textvariable=var, bg=_t("BG3"),
-                          fg=col, font=("Courier New", 9, "bold"))
-            _tag(l2, "stat_box")
-            l2.pack(side="left")
-
-        # ── BACKTEST P&L ──────────────────────────────────────────────────────
-        sec_pnl, _ = accordion("BACKTEST  P&L", expanded=True)
-        self._v_start = tk.StringVar(value="—")
-        self._v_final = tk.StringVar(value="—")
-        self._v_pnl   = tk.StringVar(value="—")
-        self._v_pct   = tk.StringVar(value="—")
-        stat(sec_pnl, "START BAL",  self._v_start, _t("TEXT2"), fs=12)
-        stat(sec_pnl, "FINAL BAL",  self._v_final, _t("ACCENT"), fs=15)
-        stat(sec_pnl, "NET P&L",    self._v_pnl,   _t("GREEN"),  fs=15)
-        stat(sec_pnl, "RETURN %",   self._v_pct,   _t("YELLOW"), fs=13)
-
-        wl = tk.Frame(sec_pnl, bg=_t("BG3"))
-        _tag(wl, "stat_box")
-        wl.pack(fill="x", padx=10, pady=4)
-        self._v_wins = tk.StringVar(value="0")
-        self._v_loss = tk.StringVar(value="0")
-        for col_idx, (lbl_txt, var, col) in enumerate([
-            ("WINS",   self._v_wins, _t("GREEN")),
-            ("LOSSES", self._v_loss, _t("RED")),
-        ]):
-            l1 = tk.Label(wl, text=lbl_txt, bg=_t("BG3"), fg=_t("MUTED"), font=FONT_TINY)
-            _tag(l1, "stat_box", "muted")
-            l1.grid(row=0, column=col_idx, padx=8, pady=(5, 0), sticky="w")
-            l2 = tk.Label(wl, textvariable=var, bg=_t("BG3"), fg=col,
-                          font=("Courier New", 15, "bold"))
-            _tag(l2, "stat_box")
-            l2.grid(row=1, column=col_idx, padx=8, pady=(0, 5), sticky="w")
-        wl.columnconfigure(0, weight=1)
-        wl.columnconfigure(1, weight=1)
-
-        # ── LAST SIGNAL ───────────────────────────────────────────────────────
-        sec_sig, _ = accordion("LAST  SIGNAL", expanded=True)
-        self._last_box = tk.Frame(sec_sig, bg=_t("BG3"))
-        _tag(self._last_box, "stat_box")
-        self._last_box.pack(fill="x", padx=10, pady=4)
-        self._last_lines = []
-        for _ in range(9):
-            lbl = tk.Label(self._last_box, text="", bg=_t("BG3"), fg=_t("TEXT2"),
-                           font=FONT_TINY, anchor="w", justify="left", wraplength=200)
-            _tag(lbl, "stat_box", "text2")
-            lbl.pack(anchor="w", padx=6, pady=1)
-            self._last_lines.append(lbl)
+        scroll.setWidget(inner)
+        v.addWidget(scroll)
+        parent_layout.addWidget(outer)
 
     # ─────────────────────────────────────────────────────────────────────────
     #  CENTER PANEL
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _build_center(self, parent):
-        cf = tk.Frame(parent, bg=_t("BG"))
-        _tag(cf, "bg")
-        cf.pack(side="left", fill="both", expand=True, padx=10, pady=10)
+    def _build_center(self, parent_layout: QHBoxLayout):
+        cf = QWidget()
+        cf.setStyleSheet(f"background:{_t('BG')};")
+        cf_v = QVBoxLayout(cf)
+        cf_v.setContentsMargins(10, 0, 10, 0)
+        cf_v.setSpacing(0)
 
-        tab_bar = tk.Frame(cf, bg=_t("BG3"))
-        _tag(tab_bar, "canvas_bg3")
-        tab_bar.pack(fill="x")
+        # Tab bar
+        tab_bar = QWidget()
+        tab_bar.setFixedHeight(34)
+        tab_bar.setStyleSheet(f"background:{_t('BG3')};")
+        tab_h = QHBoxLayout(tab_bar)
+        tab_h.setContentsMargins(0, 0, 0, 0)
+        tab_h.setSpacing(0)
 
-        content = tk.Frame(cf, bg=_t("BG"))
-        _tag(content, "bg")
-        content.pack(fill="both", expand=True)
+        self._stack = QStackedWidget()
 
-        self._feed_panel     = tk.Frame(content, bg=_t("BG"))
-        _tag(self._feed_panel, "bg")
-        self._chart_panel    = tk.Frame(content, bg=_t("BG"))
-        _tag(self._chart_panel, "bg")
-        self._position_panel = tk.Frame(content, bg=_t("BG"))
-        _tag(self._position_panel, "bg")
-        self._perf_panel_frame = tk.Frame(content, bg=_t("BG"))
-        _tag(self._perf_panel_frame, "bg")
+        # Feed panel
+        feed_panel = QWidget()
+        feed_panel.setStyleSheet(f"background:{_t('BG')};")
+        fp_v = QVBoxLayout(feed_panel)
+        fp_v.setContentsMargins(0, 0, 0, 0)
+        self._feed = VirtualFeed(feed_panel)
+        fp_v.addWidget(self._feed)
 
-        self._feed = VirtualFeed(self._feed_panel)
-        self._feed.pack(fill="both", expand=True)
+        # Chart panel
+        chart_panel = QWidget()
+        chart_panel.setStyleSheet(f"background:{_t('BG')};")
+        cp_v = QVBoxLayout(chart_panel)
+        cp_v.setContentsMargins(0, 0, 0, 0)
+        self._equity_chart = EquityChart(chart_panel)
+        cp_v.addWidget(self._equity_chart)
 
-        self._equity_chart = EquityChart(self._chart_panel)
-        self._equity_chart.pack(fill="both", expand=True)
+        # Positions panel (with live account bar at bottom)
+        pos_panel = QWidget()
+        pos_panel.setStyleSheet(f"background:{_t('BG')};")
+        pp_v = QVBoxLayout(pos_panel)
+        pp_v.setContentsMargins(0, 0, 0, 0)
+        pp_v.setSpacing(0)
+        self._pos_manager = PositionManager(pos_panel)
+        pp_v.addWidget(self._pos_manager, 1)
 
-        self._pos_manager = PositionManager(self._position_panel)
-        self._pos_manager.pack(fill="both", expand=True)
-
-        self._perf_panel = PerformancePanel(self._perf_panel_frame)
-        self._perf_panel.pack(fill="both", expand=True)
-
-        # ── Live MT5 account stats bar (shown only in POSITIONS tab) ──────────
-        self._acct_bar = tk.Frame(self._position_panel, bg=_t("BG3"), height=32)
-        _tag(self._acct_bar, "canvas_bg3")
-        self._acct_bar.pack(fill="x", side="bottom")
-        self._acct_bar.pack_propagate(False)
-
-        self._v_live_bal    = tk.StringVar(value="Balance: —")
-        self._v_live_equity = tk.StringVar(value="Equity: —")
-        self._v_live_margin = tk.StringVar(value="Margin: —")
-        self._v_live_pnl    = tk.StringVar(value="Float P&L: —")
-        for var, col in [
-            (self._v_live_bal,    "TEXT"),
-            (self._v_live_equity, "ACCENT"),
-            (self._v_live_pnl,    "GREEN"),
-            (self._v_live_margin, "TEXT2"),
+        acct_bar = QWidget()
+        acct_bar.setFixedHeight(32)
+        acct_bar.setStyleSheet(f"background:{_t('BG3')};")
+        acct_bar_h = QHBoxLayout(acct_bar)
+        acct_bar_h.setContentsMargins(0, 0, 0, 0)
+        acct_bar_h.setSpacing(0)
+        self._live_bal_lbl    = QLabel("Balance: —")
+        self._live_equity_lbl = QLabel("Equity: —")
+        self._live_pnl_lbl    = QLabel("Float P&L: —")
+        self._live_margin_lbl = QLabel("Margin: —")
+        for lbl, col in [
+            (self._live_bal_lbl,    "TEXT"),
+            (self._live_equity_lbl, "ACCENT"),
+            (self._live_pnl_lbl,    "GREEN"),
+            (self._live_margin_lbl, "TEXT2"),
         ]:
-            lbl = tk.Label(self._acct_bar, textvariable=var,
-                           bg=_t("BG3"), fg=_t(col),
-                           font=("Courier New", 8, "bold"), padx=12)
-            _tag(lbl, "canvas_bg3")
-            lbl.pack(side="left", pady=6)
+            lbl.setFont(qfont(8, bold=True))
+            lbl.setStyleSheet(
+                f"color:{_t(col)};background:transparent;padding:0 12px;")
+            acct_bar_h.addWidget(lbl)
+        acct_bar_h.addStretch()
+        pp_v.addWidget(acct_bar)
 
-        all_panels   = [self._feed_panel, self._chart_panel, self._position_panel, self._perf_panel_frame]
-        all_btns: list = []
+        # Performance panel
+        perf_panel = QWidget()
+        perf_panel.setStyleSheet(f"background:{_t('BG')};")
+        perf_v = QVBoxLayout(perf_panel)
+        perf_v.setContentsMargins(0, 0, 0, 0)
+        self._perf_panel = PerformancePanel(perf_panel)
+        perf_v.addWidget(self._perf_panel)
 
-        def switch(target_panel, active_btn):
-            for p in all_panels:
-                p.pack_forget()
-            target_panel.pack(fill="both", expand=True)
-            for b in all_btns:
-                b.config(fg=_t("TEXT2"), bg=_t("BG3"))
-            active_btn.config(fg=_t("ACCENT"), bg=_t("BORDER"))
+        self._stack.addWidget(feed_panel)
+        self._stack.addWidget(chart_panel)
+        self._stack.addWidget(pos_panel)
+        self._stack.addWidget(perf_panel)
 
-        btn_feed  = tk.Button(tab_bar, text="SIGNAL FEED",
-                              font=("Courier New", 9, "bold"),
-                              bg=_t("BORDER"), fg=_t("ACCENT"),
-                              relief="flat", pady=5, padx=14, cursor="hand2")
-        btn_chart = tk.Button(tab_bar, text="EQUITY CHART",
-                              font=("Courier New", 9, "bold"),
-                              bg=_t("BG3"), fg=_t("TEXT2"),
-                              relief="flat", pady=5, padx=14, cursor="hand2")
-        btn_pos   = tk.Button(tab_bar, text="POSITIONS",
-                              font=("Courier New", 9, "bold"),
-                              bg=_t("BG3"), fg=_t("TEXT2"),
-                              relief="flat", pady=5, padx=14, cursor="hand2")
-        btn_perf  = tk.Button(tab_bar, text="PERFORMANCE",
-                              font=("Courier New", 9, "bold"),
-                              bg=_t("BG3"), fg=_t("TEXT2"),
-                              relief="flat", pady=5, padx=14, cursor="hand2")
+        # Tab buttons
+        _tabs = [
+            ("SIGNAL FEED",  0),
+            ("EQUITY CHART", 1),
+            ("POSITIONS",    2),
+            ("PERFORMANCE",  3),
+        ]
+        self._tab_btns: List[QPushButton] = []
+        for label, idx in _tabs:
+            btn = QPushButton(label)
+            btn.setFont(qfont(9, bold=True))
+            btn.setCheckable(True)
+            btn.setChecked(idx == 0)
+            btn.setStyleSheet(
+                "QPushButton{background:%s;color:%s;border:none;padding:5px 14px;}"
+                "QPushButton:checked{background:%s;color:%s;border-bottom:2px solid %s;}" % (
+                    _t("BG3"), _t("TEXT2"),
+                    _t("BORDER"), _t("ACCENT"), _t("ACCENT"),
+                ))
+            btn.clicked.connect(lambda _c, i=idx, b=btn: self._switch_tab(i, b))
+            tab_h.addWidget(btn)
+            self._tab_btns.append(btn)
+        tab_h.addStretch()
 
-        all_btns.extend([btn_feed, btn_chart, btn_pos, btn_perf])
-        btn_feed.config( command=lambda: switch(self._feed_panel,       btn_feed))
-        btn_chart.config(command=lambda: switch(self._chart_panel,      btn_chart))
-        btn_pos.config(  command=lambda: switch(self._position_panel,   btn_pos))
-        btn_perf.config( command=lambda: switch(self._perf_panel_frame, btn_perf))
+        tab_sep = QFrame()
+        tab_sep.setFrameShape(QFrame.Shape.HLine)
+        tab_sep.setStyleSheet(f"color:{_t('BORDER')};")
 
-        for b in all_btns:
-            _tag(b, "btn_normal")
-            b.pack(side="left")
+        cf_v.addWidget(tab_bar)
+        cf_v.addWidget(tab_sep)
+        cf_v.addWidget(self._stack, 1)
+        parent_layout.addWidget(cf, 1)
 
-        tab_sep = tk.Frame(tab_bar, bg=_t("BORDER"), height=1)
-        _tag(tab_sep, "border_line")
-        tab_sep.pack(side="bottom", fill="x")
+    def _switch_tab(self, idx: int, active_btn: QPushButton):
+        self._stack.setCurrentIndex(idx)
+        for b in self._tab_btns:
+            b.setChecked(b is active_btn)
 
-        self._feed_panel.pack(fill="both", expand=True)
+    # ─────────────────────────────────────────────────────────────────────────
+    #  RIGHT PANEL
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _build_right(self, parent_layout: QHBoxLayout):
+        outer = QWidget()
+        outer.setFixedWidth(230)
+        outer.setStyleSheet(f"background:{_t('BG2')};")
+        v = QVBoxLayout(outer)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("border:none;background:transparent;")
+
+        inner = QWidget()
+        inner.setStyleSheet(f"background:{_t('BG2')};")
+        inner_v = QVBoxLayout(inner)
+        inner_v.setContentsMargins(0, 0, 0, 0)
+        inner_v.setSpacing(0)
+
+        def _add_stat(parent_v, label, color_key, fs=18):
+            frame, val_lbl = _stat_box(label, color_key, fs)
+            pw = QWidget()
+            pw.setStyleSheet(f"background:{_t('BG2')};")
+            ph = QHBoxLayout(pw)
+            ph.setContentsMargins(10, 4, 10, 4)
+            ph.addWidget(frame)
+            parent_v.addWidget(pw)
+            return val_lbl
+
+        # ── SIGNAL STATS ──────────────────────────────────────────────────────
+        sec_sig_stats = _Accordion("SIGNAL  STATS", expanded=True)
+        self._v_cycles  = _add_stat(sec_sig_stats.body_layout(), "CYCLES SCANNED", "ACCENT2")
+        self._v_cycles.setText("0")
+        self._v_signals = _add_stat(sec_sig_stats.body_layout(), "SIGNALS FIRED",  "ACCENT")
+        self._v_signals.setText("0")
+        self._v_mode    = _add_stat(sec_sig_stats.body_layout(), "MODE",           "TEXT", fs=14)
+        self._v_mode.setText("SCALP")
+        inner_v.addWidget(sec_sig_stats)
+
+        # ── TRADE STATS ───────────────────────────────────────────────────────
+        sec_trade_stats = _Accordion("TRADE  STATS", expanded=True)
+        self._v_trades = _add_stat(sec_trade_stats.body_layout(), "REAL TRADES", "YELLOW")
+        self._v_trades.setText("0")
+        self._v_wr     = _add_stat(sec_trade_stats.body_layout(), "WIN RATE",    "GREEN")
+        self._v_wr.setText("—")
+        inner_v.addWidget(sec_trade_stats)
+
+        # ── FUNDED DRAWDOWN ───────────────────────────────────────────────────
+        sec_dd = _Accordion("FUNDED  DRAWDOWN", expanded=True)
+        self._v_daily_dd   = _add_stat(sec_dd.body_layout(), "DAILY DD",   "YELLOW", fs=12)
+        self._v_daily_dd.setText("—")
+        self._v_alltime_dd = _add_stat(sec_dd.body_layout(), "ALLTIME DD", "RED",    fs=12)
+        self._v_alltime_dd.setText("—")
+        self._v_dd_status  = _add_stat(sec_dd.body_layout(), "STATUS",     "GREEN",  fs=12)
+        self._v_dd_status.setText("OK")
+        inner_v.addWidget(sec_dd)
+
+        # ── BACKTEST P&L ──────────────────────────────────────────────────────
+        sec_pnl = _Accordion("BACKTEST  P&L", expanded=True)
+        self._v_start = _add_stat(sec_pnl.body_layout(), "START BAL",  "TEXT2",  fs=12)
+        self._v_start.setText("—")
+        self._v_final = _add_stat(sec_pnl.body_layout(), "FINAL BAL",  "ACCENT", fs=15)
+        self._v_final.setText("—")
+        self._v_pnl   = _add_stat(sec_pnl.body_layout(), "NET P&L",    "GREEN",  fs=15)
+        self._v_pnl.setText("—")
+        self._v_pct   = _add_stat(sec_pnl.body_layout(), "RETURN %",   "YELLOW", fs=13)
+        self._v_pct.setText("—")
+
+        # Wins/Losses box
+        wl_frame = QFrame()
+        wl_frame.setStyleSheet(f"background:{_t('BG3')};border-radius:2px;")
+        wl_grid = QGridLayout(wl_frame)
+        wl_grid.setContentsMargins(8, 5, 8, 5)
+        wl_grid.setSpacing(4)
+        for col_i, (lbl_txt, color_key) in enumerate([("WINS","GREEN"),("LOSSES","RED")]):
+            title = QLabel(lbl_txt)
+            title.setFont(qfont(7))
+            title.setStyleSheet(f"color:{_t('MUTED')};background:transparent;")
+            wl_grid.addWidget(title, 0, col_i)
+            val = QLabel("0")
+            val.setFont(qfont(15, bold=True))
+            val.setStyleSheet(f"color:{_t(color_key)};background:transparent;")
+            wl_grid.addWidget(val, 1, col_i)
+            if color_key == "GREEN":
+                self._v_wins = val
+            else:
+                self._v_loss = val
+        wl_pw = QWidget()
+        wl_pw.setStyleSheet(f"background:{_t('BG2')};")
+        wl_ph = QHBoxLayout(wl_pw)
+        wl_ph.setContentsMargins(10, 4, 10, 4)
+        wl_ph.addWidget(wl_frame)
+        sec_pnl.body_layout().addWidget(wl_pw)
+        inner_v.addWidget(sec_pnl)
+
+        # ── LAST SIGNAL ───────────────────────────────────────────────────────
+        sec_sig = _Accordion("LAST  SIGNAL", expanded=True)
+        last_box_frame = QFrame()
+        last_box_frame.setStyleSheet(f"background:{_t('BG3')};border-radius:2px;")
+        last_box_v = QVBoxLayout(last_box_frame)
+        last_box_v.setContentsMargins(6, 4, 6, 4)
+        last_box_v.setSpacing(1)
+        self._last_lines: List[QLabel] = []
+        for _ in range(9):
+            lbl = QLabel("")
+            lbl.setFont(qfont(7))
+            lbl.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+            lbl.setWordWrap(False)
+            last_box_v.addWidget(lbl)
+            self._last_lines.append(lbl)
+        last_pw = QWidget()
+        last_pw.setStyleSheet(f"background:{_t('BG2')};")
+        last_ph = QHBoxLayout(last_pw)
+        last_ph.setContentsMargins(10, 4, 10, 4)
+        last_ph.addWidget(last_box_frame)
+        sec_sig.body_layout().addWidget(last_pw)
+        inner_v.addWidget(sec_sig)
+        inner_v.addStretch()
+
+        scroll.setWidget(inner)
+        v.addWidget(scroll)
+        parent_layout.addWidget(outer)
 
     # ─────────────────────────────────────────────────────────────────────────
     #  HELPERS
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _btn(self, parent, text, color, cmd):
-        b = tk.Button(parent, text=text, command=cmd,
-                      bg=_t("BG3"), fg=color,
-                      activebackground=_t("BORDER"), activeforeground=color,
-                      relief="flat", font=("Courier New", 9, "bold"),
-                      pady=7, cursor="hand2",
-                      highlightthickness=1, highlightbackground=_t("BORDER"))
-        _tag(b, "btn_normal")
-        b.bind("<Enter>", lambda e: b.config(bg=_t("BORDER")))
-        b.bind("<Leave>", lambda e: b.config(bg=_t("BG3")))
-        return b
+    def _make_btn(self, text: str, color_key: str, cmd) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setFont(qfont(9, bold=True))
+        btn.setStyleSheet(
+            f"QPushButton{{background:{_t('BG3')};color:{_t(color_key)};"
+            f"border:1px solid {_t('BORDER')};padding:7px;border-radius:2px;}}"
+            f"QPushButton:hover{{background:{_t('BORDER')};}}"
+            f"QPushButton:disabled{{color:{_t('MUTED')};border-color:{_t('BG3')};}}")
+        btn.clicked.connect(cmd)
+        return btn
 
     def _tick_clock(self):
-        self._clock_var.set(datetime.now(NAIROBI_TZ).strftime("NBI  %Y-%m-%d  %H:%M:%S"))
-        self.after(1000, self._tick_clock)
+        self._clock_lbl.setText(
+            datetime.now(NAIROBI_TZ).strftime("NBI  %Y-%m-%d  %H:%M:%S"))
 
     def _tick_session(self):
         name, col_key = _current_session()
-        self._session_var.set(f"◉  {name}")
-        self._session_lbl.config(fg=_t(col_key))
-        self.after(10_000, self._tick_session)
+        self._session_lbl.setText(f"◉  {name}")
+        self._session_lbl.setStyleSheet(
+            f"color:{_t(col_key)};background:transparent;padding:0 10px;")
+
+    # ── UI Settings Persistence ───────────────────────────────────────────────
+    # Saves session mode, sliders, balance etc. to data/ui_settings.json so
+    # they survive restarts. Loaded after _build_ui() so all widgets exist.
+
+    _UI_SETTINGS_PATH = os.path.join("data", "ui_settings.json")
+
+    def _save_ui_settings(self) -> None:
+        try:
+            os.makedirs("data", exist_ok=True)
+            payload = {
+                "session_mode": self._session_mode,
+                "risk_slider":  self._risk_slider.value(),
+                "wr_slider":    self._wr_slider.value(),
+                "tp_combo":     self._tp_combo.currentText(),
+                "trail_gap":    self._trail_gap.text(),
+                "balance":      self._bal_entry.text(),
+            }
+            with open(self._UI_SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+        except Exception:
+            pass
+
+    def _load_ui_settings(self) -> None:
+        try:
+            if not os.path.exists(self._UI_SETTINGS_PATH):
+                return
+            with open(self._UI_SETTINGS_PATH, encoding="utf-8") as f:
+                s = json.load(f)
+            if "session_mode" in s:
+                self._session_mode = s["session_mode"]
+                self._update_session_btn()
+            if "risk_slider" in s:
+                self._risk_slider.setValue(int(s["risk_slider"]))
+            if "wr_slider" in s:
+                self._wr_slider.setValue(int(s["wr_slider"]))
+            if "tp_combo" in s:
+                idx = self._tp_combo.findText(s["tp_combo"])
+                if idx >= 0:
+                    self._tp_combo.setCurrentIndex(idx)
+            if "trail_gap" in s:
+                self._trail_gap.setText(str(s["trail_gap"]))
+            if "balance" in s:
+                self._bal_entry.setText(str(s["balance"]))
+        except Exception:
+            pass
 
     def _open_broker_switcher(self):
-        """Open the floating broker switcher dialog."""
         def _on_broker_change(profile):
-            self._broker_name_lbl.config(text="", fg=profile.color)
-            self._broker_btn.config(text="⚡ " + profile.name.upper(), bg=profile.color)
-            self.title("QUANTER  //  " + profile.name.upper() + "  //  XAUUSD ICT·SMC")
+            self._broker_btn.setText("⚡ " + profile.name.upper())
+            self._broker_btn.setStyleSheet(
+                f"background:{profile.color};color:{_t('BG')};border:none;padding:3px 10px;")
+            self.setWindowTitle("QUANTER  //  " + profile.name.upper() + "  //  XAUUSD ICT·SMC")
             if getattr(self, "_is_live", False):
-                import tkinter.messagebox as mb
-                msg = ("Switched to " + profile.name + ".\n"
-                       "Stop and restart the live session to reconnect "
-                       "MT5 to the new terminal.")
-                mb.showwarning("Broker Changed", msg, parent=self)
+                QMessageBox.warning(
+                    self, "Broker Changed",
+                    f"Switched to {profile.name}.\n"
+                    "Stop and restart the live session to reconnect MT5 to the new terminal.")
         open_broker_switcher(parent=self, on_change=_on_broker_change)
-    def _cycle_session_mode(self):
-        """
-        Cycle through session modes: LONDON_NY → ALL_SESSIONS → 24HR → LONDON_NY …
-        Applies to all 3 trading modes (swing, scalp, funded).
 
-        LONDON_NY    — London/NY overlap only: 12:00–21:00 UTC (best quality, scalp default)
-        ALL_SESSIONS — All major sessions: Mon–Fri 06:00–22:00 UTC
-        24HR         — Full forex week, only weekend blocked
-        """
+    def _cycle_session_mode(self):
         cycle = ["LONDON_NY", "ALL_SESSIONS", "24HR"]
         idx = cycle.index(self._session_mode) if self._session_mode in cycle else 0
         self._session_mode = cycle[(idx + 1) % len(cycle)]
         self._update_session_btn()
 
     def _update_session_btn(self):
-        """Refresh the session mode button label and colour to match current mode."""
         mode = self._session_mode
         if mode == "LONDON_NY":
-            self._sf_btn.config(
-                text="LONDON/NY",
-                bg=_t("GREEN"), fg=_t("BG"),
-            )
+            self._sf_btn.setText("LONDON/NY")
+            self._sf_btn.setStyleSheet(
+                f"background:{_t('GREEN')};color:{_t('BG')};border:none;padding:3px 8px;")
         elif mode == "ALL_SESSIONS":
-            self._sf_btn.config(
-                text="ALL SESSIONS",
-                bg=_t("ACCENT"), fg=_t("BG"),
-            )
-        else:  # 24HR
-            self._sf_btn.config(
-                text="24HR",
-                bg=_t("YELLOW"), fg=_t("BG"),
-            )
+            self._sf_btn.setText("ALL SESSIONS")
+            self._sf_btn.setStyleSheet(
+                f"background:{_t('ACCENT')};color:{_t('BG')};border:none;padding:3px 8px;")
+        else:
+            self._sf_btn.setText("24HR")
+            self._sf_btn.setStyleSheet(
+                f"background:{_t('YELLOW')};color:{_t('BG')};border:none;padding:3px 8px;")
 
     def _switch_symbol(self, sym: str):
-        self._symbol_var.set(sym)
+        self._symbol = sym
         for s, btn in self._symbol_btns.items():
             active = (s == sym)
-            btn.config(
-                bg=_t("ACCENT") if active else _t("BG3"),
-                fg=_t("BG")     if active else _t("TEXT2"),
-            )
-        self._subtitle_var.set(f"{sym}  ·  ICT / SMC  ·  LIQUIDITY ENGINE")
-        self.title(f"QUANTER  //  {sym} ICT·SMC")
-        if hasattr(self, "_rebuild_lev_menu"):
-            self._rebuild_lev_menu(sym)
+            if active:
+                btn.setStyleSheet(
+                    f"background:{_t('ACCENT')};color:{_t('BG')};"
+                    f"border:none;padding:0 6px;border-radius:2px;")
+            else:
+                btn.setStyleSheet(
+                    f"background:{_t('BG3')};color:{_t('TEXT2')};"
+                    f"border:none;padding:0 6px;border-radius:2px;")
+        self._subtitle_lbl.setText(f"{sym}  ·  ICT / SMC  ·  LIQUIDITY ENGINE")
+        self.setWindowTitle(f"QUANTER  //  {sym} ICT·SMC")
+        # Rebuild leverage choices
+        choices  = self._PEPPER_LEV.get(sym, self._PEPPER_LEV["XAUUSD"])
+        default  = self._PEPPER_LEV_DEFAULT.get(sym, "1:100")
+        self._lev_combo.blockSignals(True)
+        self._lev_combo.clear()
+        self._lev_combo.addItems(choices)
+        self._lev_combo.setCurrentText(default)
+        self._lev_combo.blockSignals(False)
+        self._refresh_local_store_label()
+        self._start_local_auto_sync()
 
-    def _on_mode_change(self):
-        mode = self._mode.get()
-        self._v_mode.set(mode.upper())
+    def _on_mode_change(self, mode: str):
+        self._v_mode.setText(mode.upper())
         if mode == "funded":
-            self._funded_frame.pack(fill="x", padx=10, pady=2)
-            self._risk_var.set(0.5)
-            self._risk_lbl.config(text="0.50%")
+            self._funded_frame.show()
+            self._risk_slider.setValue(50)   # 0.50%
         else:
-            self._funded_frame.pack_forget()
+            self._funded_frame.hide()
+
+    def _on_risk_changed(self, val: int):
+        pct = val / 100.0
+        self._risk_lbl.setText(f"{pct:.2f}%")
+
+    def _get_risk_pct(self) -> float:
+        return self._risk_slider.value() / 100.0
+
+    def _get_mode(self) -> str:
+        for btn in self._mode_grp.buttons():
+            if btn.isChecked():
+                return btn.property("mode_val") or "scalp"
+        return "scalp"
+
+    def _get_data_src(self) -> str:
+        for btn in self._data_src_grp.buttons():
+            if btn.isChecked():
+                return btn.property("src_val") or "local"
+        return "local"
 
     def _clear_bt_cache(self):
         from utils.backtester import Backtester
@@ -1210,16 +1438,15 @@ class QuanterApp(tk.Tk):
         self._set_status("Data cache cleared.", _t("MUTED"))
 
     def _on_fixed10_toggle(self):
-        """Toggle Fixed Profit Target Mode on/off."""
-        self._fixed10_var.set(not self._fixed10_var.get())
-        is_on  = self._fixed10_var.get()
-        target = self._profit_target_var.get().strip() or "10"
-        self._fixed10_lbl.config(
-            text=(f"◼  FIXED PROFIT TARGET MODE  ✓  (${target})" if is_on
-                  else "◻  FIXED PROFIT TARGET MODE"),
-            fg=_t("ACCENT2") if is_on else _t("MUTED"),
-        )
-        # Apply to executor if system is running
+        self._fixed10_on = not self._fixed10_on
+        is_on  = self._fixed10_on
+        target = self._profit_target_edit.text().strip() or "10"
+        self._fixed10_lbl.setText(
+            f"◼  FIXED PROFIT TARGET MODE  ✓  (${target})" if is_on
+            else "◻  FIXED PROFIT TARGET MODE")
+        self._fixed10_lbl.setStyleSheet(
+            f"color:{_t('ACCENT2') if is_on else _t('MUTED')};"
+            f"background:{_t('BG2')};padding:4px 10px 0 10px;")
         try:
             if hasattr(self, "_system") and self._system:
                 self._system.trade_executor.fixed_10_mode     = is_on
@@ -1227,22 +1454,17 @@ class QuanterApp(tk.Tk):
         except Exception:
             pass
         self._set_status(
-            f"Fixed profit target mode {'ENABLED' if is_on else 'DISABLED'} "
-            f"(${target} per trade).",
-            _t("ACCENT2") if is_on else _t("MUTED"),
-        )
+            f"Fixed profit target mode {'ENABLED' if is_on else 'DISABLED'} (${target} per trade).",
+            _t("ACCENT2") if is_on else _t("MUTED"))
 
     def _on_multipos_toggle(self):
-        """Toggle allow-multiple-positions on/off."""
-        self._multi_pos_var.set(not self._multi_pos_var.get())
-        is_on = self._multi_pos_var.get()
-        qty   = self._multi_pos_qty.get().strip() or "3"
-        self._multi_pos_lbl.config(
-            text=(f"◼  MULTI-POSITION  ✓  (max {qty})" if is_on
-                  else "◻  MULTI-POSITION"),
-            fg=_t("ACCENT2") if is_on else _t("MUTED"),
-        )
-        # Apply to executor if system is running
+        self._multi_pos_on = not self._multi_pos_on
+        is_on = self._multi_pos_on
+        qty   = self._multi_pos_qty_edit.text().strip() or "3"
+        self._multi_pos_lbl.setText(
+            f"◼  MULTI-POSITION  ✓  (max {qty})" if is_on else "◻  MULTI-POSITION")
+        self._multi_pos_lbl.setStyleSheet(
+            f"color:{_t('ACCENT2') if is_on else _t('MUTED')};background:transparent;")
         try:
             if hasattr(self, "_system") and self._system:
                 self._system.trade_executor.max_concurrent = self._get_max_concurrent()
@@ -1250,34 +1472,30 @@ class QuanterApp(tk.Tk):
             pass
         self._set_status(
             f"Multi-position {'ENABLED (max ' + qty + ')' if is_on else 'DISABLED (single trade)'}.",
-            _t("ACCENT2") if is_on else _t("MUTED"),
-        )
+            _t("ACCENT2") if is_on else _t("MUTED"))
 
     def _get_profit_target_usd(self) -> float:
         try:
-            v = float(self._profit_target_var.get().strip())
+            v = float(self._profit_target_edit.text().strip())
             return max(1.0, v)
         except Exception:
             return 10.0
 
     def _get_max_concurrent(self) -> int:
-        if not self._multi_pos_var.get():
-            return 1   # single trade at a time (off = strictly sequential)
+        if not self._multi_pos_on:
+            return 1
         try:
-            v = int(self._multi_pos_qty.get().strip())
+            v = int(self._multi_pos_qty_edit.text().strip())
             return max(1, min(v, 20))
         except Exception:
             return 3
 
     def _reset_session_data(self):
-        """Persist current session to disk then wipe in-memory state fresh."""
         self._save_session_to_disk()
         self._reset_stats()
         self._set_status("Session reset. Ready for new session.", _t("GREEN"))
 
     def _save_session_to_disk(self):
-        """Append the current session snapshot to a JSONL log file."""
-        import json, os
         snap  = self._session_store.snapshot()
         entry = {
             "saved_at":      datetime.now(NAIROBI_TZ).isoformat(),
@@ -1290,108 +1508,190 @@ class QuanterApp(tk.Tk):
             "max_dd_pct":    snap.get("max_dd_pct"),
             "daily_rows":    snap.get("daily_rows", []),
         }
-        log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), active_profile().session_log_name())
+        log_path = active_profile().session_log_path()
         try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
         except Exception:
             pass
 
-    def _on_close(self):
-        """Save session data then destroy the window."""
-        try:
-            self._stop_flag.set()   # stop any running threads
-            self._save_session_to_disk()
-        except Exception:
-            pass
-        self.destroy()
-
     def _update_cache_label(self):
         try:
             from utils.backtester import Backtester
             n = len(Backtester._data_cache)
-            self._cache_lbl.config(
-                text=f"Cache: {n} entr{'y' if n == 1 else 'ies'}"
-            )
+            self._cache_lbl.setText(f"Cache: {n} entr{'y' if n == 1 else 'ies'}")
         except Exception:
             pass
 
-    def _on_datasrc_change(self):
-        if self._data_src.get() == "file":
-            self._file_row.pack(fill="x", padx=10, pady=2)
-        else:
-            self._file_row.pack_forget()
+    def _on_datasrc_change(self, src: str):
+        self._file_row.setVisible(src == "file")
+        self._local_row.setVisible(src == "local")
 
     def _browse_data_dir(self):
-        d = filedialog.askdirectory(title="Select data directory containing CSV/Parquet files")
+        d = QFileDialog.getExistingDirectory(
+            self, "Select data directory containing CSV/Parquet files")
         if d:
-            self._data_dir_var.set(d)
+            self._data_dir_edit.setText(d)
+
+    # ── Local data store ──────────────────────────────────────────────────────
+
+    def _refresh_local_store_label(self):
+        try:
+            from execution.data_store import get_store
+            store  = get_store()
+            symbol = self._symbol
+            info   = store.info(symbol)
+            if not info.get("exists") or info.get("rows", 0) == 0:
+                text  = f"Store: {symbol} empty — click Bootstrap"
+                color = _t("YELLOW")
+            else:
+                start = info["start"].strftime("%Y-%m-%d")
+                end   = info["end"].strftime("%Y-%m-%d %H:%M")
+                text  = f"Store: {symbol}  {info['rows']:,} bars  {start} → {end}"
+                color = _t("MUTED")
+            self._local_store_lbl.setText(text)
+            self._local_store_lbl.setStyleSheet(
+                f"color:{color};background:transparent;")
+        except Exception as exc:
+            self._local_store_lbl.setText(f"Store: error ({exc})")
+            self._local_store_lbl.setStyleSheet(
+                f"color:{_t('RED')};background:transparent;")
+
+    def _start_local_auto_sync(self):
+        try:
+            from execution.data_store import get_store
+            store  = get_store()
+            symbol = self._symbol
+            if store.has_data(symbol):
+                store.start_auto_sync(symbol)
+        except Exception:
+            pass
+
+    def _sync_local_store(self):
+        symbol = self._symbol
+        self._set_status(f"Syncing local store for {symbol}…", _t("ACCENT2"))
+        self._local_store_lbl.setText(f"Store: syncing {symbol}…")
+
+        def run():
+            try:
+                from execution.data_store import get_store
+                store = get_store()
+                if not store.has_data(symbol):
+                    QTimer.singleShot(0, lambda: self._set_status(
+                        "No local data yet — click Bootstrap first.", _t("YELLOW")))
+                    QTimer.singleShot(0, self._refresh_local_store_label)
+                    return
+                added = store.sync(symbol)
+                msg = (f"Sync complete: +{added:,} new bars." if added
+                       else "Sync complete: already up to date.")
+                QTimer.singleShot(0, lambda m=msg: self._set_status(m, _t("GREEN")))
+            except Exception as exc:
+                err_msg = f"Sync error: {exc}"
+                QTimer.singleShot(0, lambda m=err_msg: self._set_status(m, _t("RED")))
+            finally:
+                QTimer.singleShot(0, self._refresh_local_store_label)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _bootstrap_local_store(self):
+        symbol = self._symbol
+        self._set_status(
+            f"Bootstrapping local store for {symbol}… this may take a while.", _t("ACCENT2"))
+        self._local_store_lbl.setText(f"Store: downloading {symbol}…")
+
+        def progress_cb(done, total):
+            pct = int(100 * done / max(1, total))
+            QTimer.singleShot(0, lambda: self._local_store_lbl.setText(
+                f"Store: downloading {symbol}… {pct}%"))
+
+        def run():
+            try:
+                from execution.data_store import get_store, DEFAULT_BOOTSTRAP_YEARS
+                store = get_store()
+                added = store.bootstrap(symbol, years=DEFAULT_BOOTSTRAP_YEARS,
+                                        progress_cb=progress_cb)
+                msg = (f"Bootstrap complete: +{added:,} new bars." if added
+                       else "Bootstrap complete: store already up to date.")
+                QTimer.singleShot(0, lambda m=msg: self._set_status(m, _t("GREEN")))
+                QTimer.singleShot(0, self._start_local_auto_sync)
+            except Exception as exc:
+                err_msg = f"Bootstrap error: {exc}"
+                QTimer.singleShot(0, lambda m=err_msg: self._set_status(m, _t("RED")))
+            finally:
+                QTimer.singleShot(0, self._refresh_local_store_label)
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _get_balance(self) -> float:
         try:
-            return max(10.0, float(self._bal_entry.get().replace(",", "").strip()))
+            return max(10.0, float(self._bal_entry.text().replace(",", "").strip()))
         except ValueError:
             return 10_000.0
 
     def _get_lev(self) -> int:
         try:
-            return int(self._lev_var.get().split(":")[1])
+            return int(self._lev_combo.currentText().split(":")[1])
         except (IndexError, ValueError):
             return 100
 
     def _get_trail_gap(self) -> int:
         try:
-            return max(50, int(self._trail_gap.get().strip()))
+            return max(50, int(self._trail_gap.text().strip()))
         except ValueError:
             return 500
 
     def _get_trail_act(self) -> int:
         try:
-            return max(0, int(self._trail_act.get().strip()))
+            return max(0, int(self._trail_act.text().strip()))
         except ValueError:
             return 100
+
+    def _get_tp_hard(self) -> int:
+        try:
+            return max(1, int(self._tp_hard_entry.text().strip()))
+        except ValueError:
+            from core import config as _cfg
+            return _cfg.SYMBOL_PARAMS.get(self._symbol, {}).get("TP_HARD_PTS", 2500)
 
     def _get_config(self):
         from core.config import Config
         cfg = Config()
-        cfg.SYMBOL                  = self._symbol_var.get()
-        cfg.MODE                    = self._mode.get()
-        cfg.RISK_PERCENT            = float(self._risk_var.get())
-        cfg.TRAIL_DISTANCE_PTS      = self._get_trail_gap()
-        cfg.TRAIL_ACTIVATE_PTS      = self._get_trail_act()
-        # Sync GUI trail values into symbol_param so TradeExecutor uses them
+        cfg.SYMBOL             = self._symbol
+        cfg.MODE               = self._get_mode()
+        cfg.RISK_PERCENT       = self._get_risk_pct()
+        cfg.TRAIL_DISTANCE_PTS = self._get_trail_gap()
+        cfg.TRAIL_ACTIVATE_PTS = self._get_trail_act()
         if hasattr(cfg, "SYMBOL_PARAMS") and isinstance(cfg.SYMBOL_PARAMS, dict):
             sym = cfg.SYMBOL
             if sym in cfg.SYMBOL_PARAMS:
                 cfg.SYMBOL_PARAMS[sym]["TRAIL_GAP_PTS"] = self._get_trail_gap()
                 cfg.SYMBOL_PARAMS[sym]["TRAIL_ACT_PTS"] = self._get_trail_act()
-        # Fallback: patch symbol_param method if SYMBOL_PARAMS not directly editable
-        _gap = self._get_trail_gap()
-        _act = self._get_trail_act()
+                cfg.SYMBOL_PARAMS[sym]["TP_HARD_PTS"]   = self._get_tp_hard()
+        _gap  = self._get_trail_gap()
+        _act  = self._get_trail_act()
+        _tphr = self._get_tp_hard()
         _orig_sp = getattr(cfg, "symbol_param", None)
         if callable(_orig_sp):
-            def _patched_sp(key, _orig=_orig_sp, gap=_gap, act=_act):
-                if key == "TRAIL_GAP_PTS":
-                    return gap
-                if key == "TRAIL_ACT_PTS":
-                    return act
+            def _patched_sp(key, _orig=_orig_sp, gap=_gap, act=_act, tphr=_tphr):
+                if key == "TRAIL_GAP_PTS": return gap
+                if key == "TRAIL_ACT_PTS": return act
+                if key == "TP_HARD_PTS":   return tphr
                 return _orig(key)
             cfg.symbol_param = _patched_sp
-        cfg.SESSION_MODE = self._session_mode
-        # Legacy alias for any code that still reads SESSION_FILTER_ENABLED
+        cfg.SESSION_MODE           = self._session_mode
         cfg.SESSION_FILTER_ENABLED = (self._session_mode != "24HR")
         return cfg
 
     def _set_status(self, text: str, color: str = ""):
-        self._status_var.set(text)
-        self._status_lbl.config(fg=color or _t("MUTED"))
+        self._status_lbl.setText(text)
+        self._status_lbl.setStyleSheet(
+            f"color:{color or _t('MUTED')};background:{_t('BG2')};padding:8px;")
 
     def _set_running(self, running: bool):
-        s_run  = "disabled" if running else "normal"
-        s_stop = "normal"   if running else "disabled"
-        self._btn_live.config(state=s_run)
-        self._btn_bt.config(state=s_run)
-        self._btn_stop.config(state=s_stop)
+        self._btn_live.setEnabled(not running)
+        self._btn_bt.setEnabled(not running)
+        self._btn_stop.setEnabled(running)
 
     def _stop(self):
         self._stop_flag.set()
@@ -1404,10 +1704,11 @@ class QuanterApp(tk.Tk):
         self._set_status(f"DONE  {t} signals / {n} cycles", _t("GREEN"))
 
     def _reset_stats(self):
-        self._is_live = False   # will be set True by _start_live after connect
+        self._is_live = False
         self._live_recorded_deals = set()
         self._results.clear()
         self._wins = self._losses = 0
+        self._bt_open_trades = 0
         start = self._get_balance()
         self._start_bal        = start
         self._sim_balance      = start
@@ -1417,34 +1718,34 @@ class QuanterApp(tk.Tk):
         self._feed.clear()
         self._equity_chart.reset(start)
         self._pos_manager.reset()
-        self._v_cycles.set("0")
-        self._v_signals.set("0")
-        self._v_trades.set("0")
-        self._v_wr.set("—")
-        self._v_mode.set(self._mode.get().upper())
-        self._v_start.set(f"${start:,.2f}")
-        self._v_final.set("—")
-        self._v_pnl.set("—")
-        self._v_pct.set("—")
-        self._v_wins.set("0")
-        self._v_loss.set("0")
-        self._v_daily_dd.set("—")
-        self._v_alltime_dd.set("—")
-        self._v_dd_status.set("OK")
+        self._v_cycles.setText("0")
+        self._v_signals.setText("0")
+        self._v_trades.setText("0")
+        self._v_wr.setText("—")
+        self._v_mode.setText(self._get_mode().upper())
+        self._v_start.setText(f"${start:,.2f}")
+        self._v_final.setText("—")
+        self._v_pnl.setText("—")
+        self._v_pct.setText("—")
+        self._v_wins.setText("0")
+        self._v_loss.setText("0")
+        self._v_daily_dd.setText("—")
+        self._v_alltime_dd.setText("—")
+        self._v_dd_status.setText("OK")
         for lbl in self._last_lines:
-            lbl.config(text="")
+            lbl.setText("")
 
     def _update_pnl_display(self):
         pnl  = self._sim_balance - self._start_bal
         pct  = pnl / self._start_bal * 100 if self._start_bal else 0
         sign = "+" if pnl >= 0 else ""
-        self._v_start.set(f"${self._start_bal:,.2f}")
-        self._v_final.set(f"${self._sim_balance:,.2f}")
-        self._v_pnl.set(f"{sign}${pnl:,.2f}")
-        self._v_pct.set(f"{sign}{pct:.1f}%")
+        self._v_start.setText(f"${self._start_bal:,.2f}")
+        self._v_final.setText(f"${self._sim_balance:,.2f}")
+        self._v_pnl.setText(f"{sign}${pnl:,.2f}")
+        self._v_pct.setText(f"{sign}{pct:.1f}%")
 
     def _update_funded_gauges(self, result_time=None):
-        if self._mode.get() != "funded":
+        if self._get_mode() != "funded":
             return
         today = date.today()
         if result_time and hasattr(result_time, "date"):
@@ -1453,65 +1754,44 @@ class QuanterApp(tk.Tk):
             self._daily_start_bal  = self._sim_balance
             self._last_day_checked = today
 
-        daily_dd   = (self._daily_start_bal  - self._sim_balance) / self._daily_start_bal  * 100
-        alltime_dd = (self._start_bal         - self._sim_balance) / self._start_bal        * 100
-        daily_dd   = max(0.0, daily_dd)
-        alltime_dd = max(0.0, alltime_dd)
+        daily_dd   = max(0.0, (self._daily_start_bal - self._sim_balance)
+                         / self._daily_start_bal * 100)
+        alltime_dd = max(0.0, (self._start_bal - self._sim_balance)
+                         / self._start_bal * 100)
 
-        self._v_daily_dd.set(f"{daily_dd:.2f}%  / 5%")
-        self._v_alltime_dd.set(f"{alltime_dd:.2f}%  / 10%")
+        self._v_daily_dd.setText(f"{daily_dd:.2f}%  / 5%")
+        self._v_alltime_dd.setText(f"{alltime_dd:.2f}%  / 10%")
 
         if daily_dd >= 4.5 or alltime_dd >= 9.5:
-            self._v_dd_status.set("⚠ LIMIT HIT")
+            self._v_dd_status.setText("⚠ LIMIT HIT")
         elif daily_dd >= 3.0 or alltime_dd >= 7.0:
-            self._v_dd_status.set("CAUTION")
+            self._v_dd_status.setText("CAUTION")
         else:
-            self._v_dd_status.set("OK")
+            self._v_dd_status.setText("OK")
 
     # ─────────────────────────────────────────────────────────────────────────
     #  P&L SIMULATION
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _calc_pnl(self, r: dict) -> Optional[float]:
-        trail_pts = r.get("trail_pnl_pts")
-        entry     = r.get("entry")
-        sl        = r.get("stop_loss")
-
-        # ── Backtest / trail-simulated path ───────────────────────────────────
-        # When trail_pnl_pts is present the backtester ran a real price replay.
-        # Convert points directly to USD using the risk-dollar amount and the
-        # SL distance (trail gap == initial SL distance).
-        if trail_pts is not None and entry and sl:
-            sl_pts = abs(entry - sl) / 0.01
-            if sl_pts > 0:
-                risk = self._sim_balance * (float(self._risk_var.get()) / 100.0)
-                return round(risk * (trail_pts / sl_pts), 2)
-
-        # ── Live / no-trail path — use TP target + assumed win rate ──────────
-        tp_key = {"Trail": "tp1", "TP1": "tp1", "TP2": "tp2", "TP3": "tp3"}.get(
-            self._tp_var.get(), "tp1")
-        tp = r.get(tp_key)
-        if not (entry and sl and tp):
-            return None
-        sl_d = abs(entry - sl)
-        if sl_d == 0:
-            return None
-        risk   = self._sim_balance * (float(self._risk_var.get()) / 100.0)
-        r_mult = abs(entry - tp) / sl_d
-        won    = random.random() < (self._wr_var.get() / 100.0)
-        return round(risk * r_mult, 2) if won else round(-risk, 2)
+    # NOTE: PnL is no longer computed here. The backtester (utils/backtester.py)
+    # now computes realized P&L directly from the lot size actually used for
+    # each trade (itself sized off the compounding balance) and ships it in
+    # the result row as "pnl" / "balance_after". This removes the old dual-
+    # bookkeeping bug where this method re-derived a DIFFERENT P&L using a
+    # hardcoded XAUUSD point size (broken for every other symbol) and, in the
+    # fallback branch, a random() win/loss roll that had nothing to do with
+    # the actual simulated trade outcome.
 
     def _process_result(self, r: dict):
         self._results.append(r)
-        sig = r.get("signal")   # assign FIRST — used throughout this method
+        sig = r.get("signal")
 
-        # ── SL = trail gap distance from entry ────────────────────────────────
         if sig in ("BUY", "SELL") and r.get("entry"):
             try:
                 trail_gap   = self._get_trail_gap()
-                _POINT      = {"XAUUSD": 0.01, "BTCUSD": 1.0,
-                               "EURUSD": 0.00001, "USDJPY": 0.001, "GBPUSD": 0.00001}
-                point       = _POINT.get(self._symbol_var.get(), 0.01)
+                _POINT      = {"XAUUSD":0.01,"BTCUSD":1.0,
+                               "EURUSD":0.00001,"USDJPY":0.001,"GBPUSD":0.00001}
+                point       = _POINT.get(self._symbol, 0.01)
                 gap_dist    = trail_gap * point
                 entry_price = float(r["entry"])
                 if sig == "BUY":
@@ -1521,39 +1801,58 @@ class QuanterApp(tk.Tk):
             except Exception:
                 pass
 
-        # Signal feed: ALL cycles go to the feed
+        # ── Live mode: "executed" now arrives pre-set from system.run_cycle() ──
+        # send_order()'s actual return value was captured in telem.order_placed
+        # and forwarded here.  We no longer override it with a stale slot-count
+        # check — that check was racing against the 3-s MT5 poll and was wrong
+        # when the executor itself blocked the order (slot full, duplicate entry,
+        # MT5 reject, etc.).
+        # executed=True  → "TRADE" label in the feed AND an immediate position row.
+        # executed=False → "SIGNAL" label, no position row added here.
+
         self._feed.add_row(r)
 
-        # ── Opposing-signal exit rule ──────────────────────────────────────────
         if sig in ("BUY", "SELL") and self._is_live:
+            # Immediately inject a provisional position row when the order was
+            # actually placed, so the positions tab is live right away instead
+            # of waiting up to 3 s for the MT5 poll to discover it.
+            if r.get("executed"):
+                self._pos_manager.add_live_provisional({
+                    "symbol":    r.get("symbol", self._symbol),
+                    "direction": sig,
+                    "entry":     r.get("entry"),
+                    "sl":        r.get("stop_loss"),
+                    "tp1":       r.get("tp1"),
+                    "lots":      r.get("lot_size"),
+                    "open_time": r.get("time"),
+                })
             try:
                 if hasattr(self, "_system") and self._system:
                     closed = self._system.trade_executor.notify_signal(sig)
                     for ticket in closed:
                         self._set_status(
-                            f"OPP-EXIT: #{ticket} closed (opp rule)",
-                            _t("YELLOW"),
-                        )
+                            f"OPP-EXIT: #{ticket} closed (opp rule)", _t("YELLOW"))
             except Exception:
                 pass
-        n   = len(self._results)
-        # _v_signals counts BUY/SELL signals detected (fired by engine)
-        # _v_trades  counts real executed MT5 trades (updated by mt5_deals in live)
-        #            or simulated backtest trades (updated here when not live)
-        s   = sum(1 for x in self._results if x.get("signal") in ("BUY", "SELL"))
+
+        n = len(self._results)
+        s = sum(1 for x in self._results if x.get("signal") in ("BUY", "SELL"))
 
         if n % 10 == 0 or sig in ("BUY", "SELL"):
-            self._v_cycles.set(str(n))
-            self._v_signals.set(str(s))
+            self._v_cycles.setText(str(n))
+            self._v_signals.setText(str(s))
             if not self._is_live:
-                # In live mode, _v_trades is updated only by mt5_deals (real trades)
-                real_trades = self._wins + self._losses
-                self._v_trades.set(str(real_trades))
+                self._v_trades.setText(str(self._wins + self._losses))
+            # In live mode _wins/_losses are never incremented (backtest path only).
+            # The live trade count comes from session_store, updated by mt5_deals.
+            # We read it here so the sidebar stays current on every BUY/SELL scan.
+            else:
+                snap = self._session_store.snapshot()
+                self._v_trades.setText(str(snap.get("total_trades", 0)))
 
         pnl_for_store: Optional[float] = None
 
         if sig in ("BUY", "SELL"):
-            # ── Update "Last Signal" box always (signal info, not trade info) ──
             def fmt(key, dec=3):
                 v = r.get(key)
                 return f"{v:.{dec}f}" if v else "—"
@@ -1570,20 +1869,35 @@ class QuanterApp(tk.Tk):
                 ("TP 2",      fmt("tp2"),         _t("GREEN")),
                 ("TP 3",      fmt("tp3"),         _t("GREEN")),
                 ("LOTS",      fmt("lot_size", 2), _t("ACCENT")),
-                ("REASON",    str(r.get("reason", ""))[:55], _t("MUTED")),
+                ("REASON",    str(r.get("reason",""))[:55], _t("MUTED")),
             ]
             for i, (k, v, c) in enumerate(rows):
-                self._last_lines[i].config(text=f"{k:<9} {v}", fg=c)
+                self._last_lines[i].setText(f"{k:<9} {v}")
+                self._last_lines[i].setStyleSheet(
+                    f"color:{c};background:transparent;")
 
-            # ── Backtest only: simulate P&L, update equity, add to positions ──
-            # In live mode, real trade data arrives via mt5_deals / mt5_account.
-            # Mixing simulated P&L with live signals causes the phantom equity
-            # spike and fake position rows you see in the screenshots.
-            if not self._is_live:
-                pnl = self._calc_pnl(r)
+            # ── Backtest: use the executed flag set by the backtester ──────────
+            # The backtester already enforces one-trade-at-a-time (in_trade gate)
+            # so executed=True means the signal was actually simulated as a trade.
+            # We still guard against live mode leaking through this path.
+            is_executed_trade = (
+                not self._is_live
+                and bool(r.get("executed"))
+                and r.get("lot_size") is not None
+            )
+
+            if is_executed_trade:
+                # pnl/balance_after are computed by the backtester itself from
+                # the lot size actually used for this trade (which was sized
+                # off the running balance at the time) — the GUI no longer
+                # re-derives a separate, inconsistent P&L figure here.
+                # pnl can be None when the trade ran off the end of the
+                # dataset before _simulate_trail could resolve an exit.
+                pnl = r.get("pnl")
                 if pnl is not None:
                     pnl_for_store = pnl
-                    self._sim_balance += pnl
+                    bal_after     = r.get("balance_after")
+                    self._sim_balance = bal_after if bal_after is not None else (self._sim_balance + pnl)
 
                     ts_raw = r.get("time")
                     if isinstance(ts_raw, datetime):
@@ -1596,7 +1910,6 @@ class QuanterApp(tk.Tk):
                     else:
                         ts_push = None
 
-                    # Equity chart — trade-triggered updates only
                     self._equity_chart.push(self._sim_balance, ts_push)
 
                     if pnl > 0:
@@ -1604,24 +1917,21 @@ class QuanterApp(tk.Tk):
                     else:
                         self._losses += 1
                     total = self._wins + self._losses
-                    self._v_wr.set(f"{self._wins/total*100:.0f}%")
-                    self._v_wins.set(str(self._wins))
-                    self._v_loss.set(str(self._losses))
+                    self._v_wr.setText(f"{self._wins/total*100:.0f}%")
+                    self._v_wins.setText(str(self._wins))
+                    self._v_loss.setText(str(self._losses))
                     self._update_pnl_display()
                     self._update_funded_gauges(result_time=r.get("time"))
 
-                    trail_exit_price = r.get("trail_exit")
                     trail_pts        = r.get("trail_pnl_pts")
-
-                    # Status derived from trail replay outcome, not random draw
+                    trail_exit_price = r.get("trail_exit")
                     if trail_pts is not None:
                         trade_status = "TP HIT" if trail_pts >= 0 else "SL HIT"
                     else:
                         trade_status = "TP HIT" if pnl > 0 else "SL HIT"
 
-                    # Positions panel: only backtest-simulated trades
                     self._pos_manager.add_bt_position({
-                        "symbol":        r.get("symbol", self._symbol_var.get()),
+                        "symbol":        r.get("symbol", self._symbol),
                         "direction":     sig,
                         "entry":         r.get("entry"),
                         "sl":            r.get("stop_loss"),
@@ -1631,24 +1941,33 @@ class QuanterApp(tk.Tk):
                         "lots":          r.get("lot_size"),
                         "open_time":     r.get("time"),
                         "pnl":           pnl,
+                        "balance_after": self._sim_balance,
                         "trail_exit":    trail_exit_price,
                         "trail_pnl_pts": trail_pts,
                         "status":        trade_status,
                     })
 
-        # ── Feed session store (all cycles — for gate kill tracking) ──────────
+
         ts_obj = r.get("time")
         if not isinstance(ts_obj, datetime):
             ts_obj = datetime.now(NAIROBI_TZ)
         elif ts_obj.tzinfo is None:
             ts_obj = ts_obj.replace(tzinfo=NAIROBI_TZ)
 
+        # In live mode: BUY/SELL signals must NOT be recorded as trades here.
+        # Trade accounting (P&L, wins, losses, _total_trades, _total_signals)
+        # is owned exclusively by the mt5_deals handler which uses real MT5
+        # deal data. Calling record_cycle with signal="BUY"/"SELL" here would
+        # double-count _total_signals, making SIGNALS FIRED == REAL TRADES.
+        # We still record NO TRADE cycles so gate-kill tallies are accurate.
+        record_signal = sig if not self._is_live else "NO TRADE"
+        record_gate   = r.get("kill_gate") if record_signal == "NO TRADE" else None
         self._session_store.record_cycle(
             ts          = ts_obj,
-            signal      = sig or "NO TRADE",
-            pnl_usd     = pnl_for_store,   # None for no-trade cycles
+            signal      = record_signal,
+            pnl_usd     = pnl_for_store,
             new_balance = self._sim_balance,
-            kill_gate   = r.get("kill_gate"),
+            kill_gate   = record_gate,
         )
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1680,43 +1999,41 @@ class QuanterApp(tk.Tk):
                     self._set_status(msg["text"], msg.get("color", ""))
 
                 elif kind == "mt5_account":
-                    d = msg["data"]
-                    bal    = d.get("balance",  0.0)
-                    eq     = d.get("equity",   0.0)
-                    margin = d.get("margin",   0.0)
+                    d      = msg["data"]
+                    bal    = d.get("balance",   0.0)
+                    eq     = d.get("equity",    0.0)
+                    margin = d.get("margin",    0.0)
                     flt    = d.get("float_pnl", 0.0)
-                    self._v_live_bal.set(   f"Balance  ${bal:,.2f}")
-                    self._v_live_equity.set(f"Equity   ${eq:,.2f}")
-                    self._v_live_margin.set(f"Margin   ${margin:,.2f}")
-                    self._v_live_pnl.set(   f"Float P&L  {'+'if flt>=0 else ''}${flt:,.2f}")
+                    self._live_bal_lbl.setText(   f"Balance  ${bal:,.2f}")
+                    self._live_equity_lbl.setText(f"Equity   ${eq:,.2f}")
+                    self._live_margin_lbl.setText(f"Margin   ${margin:,.2f}")
+                    self._live_pnl_lbl.setText(
+                        f"Float P&L  {'+'if flt>=0 else ''}${flt:,.2f}")
                     self._equity_chart.push(eq, datetime.now(NAIROBI_TZ))
-                    self._v_final.set(f"${eq:,.2f}")
+                    self._v_final.setText(f"${eq:,.2f}")
 
                 elif kind == "mt5_deals":
-                    d = msg["data"]
+                    d      = msg["data"]
                     wins   = d.get("wins",    0)
                     losses = d.get("losses",  0)
                     net    = d.get("net_pnl", 0.0)
                     bal    = d.get("balance",  self._start_bal)
-                    deals  = d.get("deals",   [])   # list of {profit, time} dicts
+                    deals  = d.get("deals",   [])
                     total  = wins + losses
                     self._wins   = wins
                     self._losses = losses
-                    self._v_wins.set(str(wins))
-                    self._v_loss.set(str(losses))
-                    self._v_trades.set(str(total))   # real MT5 executed trades only
+                    self._v_wins.setText(str(wins))
+                    self._v_loss.setText(str(losses))
+                    self._v_trades.setText(str(total))
                     if total > 0:
-                        self._v_wr.set(f"{wins/total*100:.0f}%")
+                        self._v_wr.setText(f"{wins/total*100:.0f}%")
                     sign = "+" if net >= 0 else ""
-                    self._v_pnl.set(f"{sign}${net:,.2f}")
+                    self._v_pnl.setText(f"{sign}${net:,.2f}")
                     pct = net / self._start_bal * 100 if self._start_bal else 0
-                    self._v_pct.set(f"{'+'if pct>=0 else ''}{pct:.1f}%")
+                    self._v_pct.setText(f"{'+'if pct>=0 else ''}{pct:.1f}%")
                     self._sim_balance = bal
                     self._update_funded_gauges()
 
-                    # Feed each NEW closed deal into session_store so Performance
-                    # panel equity curve, drawdown, and daily table are real.
-                    # _acct_poll sends cumulative deals every 3s — deduplicate.
                     for deal in deals:
                         ticket = deal.get("ticket")
                         if ticket and ticket in self._live_recorded_deals:
@@ -1737,6 +2054,18 @@ class QuanterApp(tk.Tk):
                             new_balance = bal,
                             kill_gate   = None,
                         )
+                        # Back-fill close details onto the matching live position so
+                        # the positions tab shows real exit price, P&L, and close time.
+                        pos_ticket = deal.get("position")
+                        if pos_ticket:
+                            self._pos_manager.finalize_live_position(
+                                position_ticket = pos_ticket,
+                                close_price     = deal.get("price"),
+                                close_time      = deal_time,
+                                profit          = deal_pnl,
+                                swap            = deal.get("swap", 0.0),
+                                commission      = deal.get("commission", 0.0),
+                            )
 
                 elif kind == "mt5_refresh_positions":
                     try:
@@ -1751,13 +2080,10 @@ class QuanterApp(tk.Tk):
         except queue.Empty:
             pass
 
-        # Refresh performance panel every poll cycle
         try:
             self._perf_panel.refresh(self._session_store.snapshot())
         except Exception:
             pass
-
-        self.after(150, self._poll_queue)
 
     # ─────────────────────────────────────────────────────────────────────────
     #  LIVE MODE
@@ -1770,7 +2096,7 @@ class QuanterApp(tk.Tk):
         self._set_status("CONNECTING…", _t("ACCENT2"))
 
         cfg    = self._get_config()
-        autoex = self._autoex.get()
+        autoex = self._autoex_chk.isChecked()
         q      = self._q
         stop   = self._stop_flag
 
@@ -1779,65 +2105,48 @@ class QuanterApp(tk.Tk):
                 from system import ICTSMCSystem
                 import MetaTrader5 as mt5
                 system = ICTSMCSystem(cfg, auto_execute=autoex)
-                # Store reference for opp-exit rule and profit/multipos toggles
                 self._system = system
-                # Apply current Fixed Profit Target and Multi-Position state
-                system.trade_executor.fixed_10_mode     = self._fixed10_var.get()
+                system.trade_executor.fixed_10_mode     = self._fixed10_on
                 system.trade_executor.profit_target_usd = self._get_profit_target_usd()
                 system.trade_executor.max_concurrent    = self._get_max_concurrent()
                 if not system.data_provider.connect():
-                    q.put({"kind": "status", "text": "MT5 CONNECT FAILED", "color": _t("RED")})
+                    q.put({"kind":"status","text":"MT5 CONNECT FAILED","color":_t("RED")})
                     return
 
-                # ── Populate balance & leverage from live MT5 account ─────────
                 try:
                     acct = mt5.account_info()
                     if acct:
                         live_bal = float(acct.balance)
                         live_lev = int(acct.leverage)
-                        # Push to GUI fields from the main thread via after()
                         def _sync_acct_fields(bal=live_bal, lev=live_lev):
                             try:
-                                self._bal_entry.config(state="normal")
-                                self._bal_entry.delete(0, "end")
-                                self._bal_entry.insert(0, f"{bal:,.2f}")
-                                # Match leverage to nearest option in menu, or set as-is
+                                self._bal_entry.setText(f"{bal:,.2f}")
                                 lev_str = f"1:{lev}"
-                                menu    = self._lev_menu
-                                if menu:
-                                    opts = [menu["menu"].entrycget(i, "label")
-                                            for i in range(menu["menu"].index("end") + 1)]
-                                    if lev_str not in opts:
-                                        # Add the broker's actual leverage to menu
-                                        menu["menu"].add_command(
-                                            label=lev_str,
-                                            command=lambda v=lev_str: self._lev_var.set(v))
-                                self._lev_var.set(lev_str)
-                                # Update start balance tracking
+                                if self._lev_combo.findText(lev_str) < 0:
+                                    self._lev_combo.addItem(lev_str)
+                                self._lev_combo.setCurrentText(lev_str)
                                 self._start_bal       = live_bal
                                 self._sim_balance     = live_bal
                                 self._daily_start_bal = live_bal
                                 self._session_store.reset(live_bal)
                                 self._equity_chart.reset(live_bal)
-                                self._v_start.set(f"${live_bal:,.2f}")
-                                # Open SIMULATION PARAMETERS if currently collapsed,
-                                # and show the "pulled from MT5" badge
+                                self._v_start.setText(f"${live_bal:,.2f}")
                                 if not self._sim_params_open:
-                                    self._sim_accordion_toggle()
-                                self._sim_live_row.pack(fill="x", padx=10, pady=(0, 2))
+                                    self._sec_sim._toggle()
+                                    self._sim_params_open = True
+                                self._sim_live_lbl.show()
                             except Exception:
                                 pass
-                        self.after(0, _sync_acct_fields)
+                        QTimer.singleShot(0, _sync_acct_fields)
                 except Exception:
                     pass
-                q.put({"kind": "status", "text": "LIVE  SCANNING…", "color": _t("GREEN")})
-                self.after(0, lambda: setattr(self, "_is_live", True))
 
+                q.put({"kind":"status","text":"LIVE  SCANNING…","color":_t("GREEN")})
+                QTimer.singleShot(0, lambda: setattr(self, "_is_live", True))
                 self._pos_manager.set_mode(live=True, config=cfg)
 
                 _session_start = datetime.now(UTC_TZ).replace(
-                    hour=0, minute=0, second=0, microsecond=0
-                )
+                    hour=0, minute=0, second=0, microsecond=0)
 
                 def _acct_poll():
                     while not stop.is_set():
@@ -1846,17 +2155,14 @@ class QuanterApp(tk.Tk):
                             if info:
                                 positions = mt5.positions_get() or []
                                 float_pnl = sum(p.profit for p in positions)
-                                q.put({"kind": "mt5_account", "data": {
+                                q.put({"kind":"mt5_account","data":{
                                     "balance":   float(info.balance),
                                     "equity":    float(info.equity),
                                     "margin":    float(info.margin),
                                     "float_pnl": float(float_pnl),
                                 }})
-
                             deals = mt5.history_deals_get(
-                                _session_start,
-                                datetime.now(UTC_TZ)
-                            )
+                                _session_start, datetime.now(UTC_TZ))
                             if deals:
                                 magic_val = cfg.MAGIC
                                 session_deals = [
@@ -1868,26 +2174,26 @@ class QuanterApp(tk.Tk):
                                 losses = sum(1 for d in session_deals if d.profit <= 0)
                                 net    = sum(d.profit for d in session_deals)
                                 if session_deals:
-                                    q.put({"kind": "mt5_deals", "data": {
+                                    q.put({"kind":"mt5_deals","data":{
                                         "wins":    wins,
                                         "losses":  losses,
                                         "net_pnl": net,
                                         "balance": float(info.balance) if info else 0.0,
-                                        # Pass per-deal detail so Performance panel
-                                        # can build a real equity curve from actual trades
-                                        "deals": [
-                                            {
-                                                "ticket": int(d.order),
-                                                "profit": float(d.profit),
-                                                "time":   datetime.fromtimestamp(
+                                        "deals": [{
+                                            # d.position = position ticket (matches _pos_manager id/ticket)
+                                            # d.order    = closing order ticket (different — not the pos key)
+                                            "ticket":     int(d.order),      # deal dedup key
+                                            "position":   int(d.position),   # links back to the open position
+                                            "profit":     float(d.profit),
+                                            "price":      float(d.price),    # actual close price
+                                            "swap":       float(d.swap),
+                                            "commission": float(d.commission),
+                                            "time":       datetime.fromtimestamp(
                                                               d.time, tz=NAIROBI_TZ),
-                                                "type":   d.type,
-                                            }
-                                            for d in session_deals
-                                        ],
+                                            "type":       d.type,
+                                        } for d in session_deals],
                                     }})
-
-                            q.put({"kind": "mt5_refresh_positions"})
+                            q.put({"kind":"mt5_refresh_positions"})
                         except Exception:
                             pass
                         stop.wait(3.0)
@@ -1899,7 +2205,11 @@ class QuanterApp(tk.Tk):
                 while not stop.is_set():
                     try:
                         signal, telem = system.run_cycle()
-                        q.put({"kind": "result", "data": {
+                        # order_placed is set by system.run_cycle() after send_order().
+                        # True  → MT5 accepted the order → feed shows "TRADE".
+                        # False → no order sent (no-signal, slot full, or MT5 reject).
+                        order_placed = getattr(telem, "order_placed", False)
+                        q.put({"kind":"result","data":{
                             "time":          datetime.now(NAIROBI_TZ),
                             "signal":        signal.signal,
                             "reason":        signal.reason,
@@ -1909,27 +2219,28 @@ class QuanterApp(tk.Tk):
                             "tp2":           signal.tp2,
                             "tp3":           signal.tp3,
                             "lot_size":      signal.lot_size,
+                            # executed=True  → "TRADE" label in the feed.
+                            # Driven by the real send_order() return value, not
+                            # a stale slot-count check in _process_result.
+                            "executed":      order_placed,
                             "trail_exit":    None,
                             "trail_pnl_pts": None,
                             "kill_gate":     telem.kill_label,
                         }})
                     except Exception as exc:
-                        q.put({"kind": "status", "text": f"ERR: {exc}", "color": _t("RED")})
+                        q.put({"kind":"status","text":f"ERR: {exc}","color":_t("RED")})
                     for _ in range(cfg.LOOP_INTERVAL * 2):
                         if stop.is_set(): break
                         time.sleep(0.5)
 
                 self._is_live = False
                 self._pos_manager.set_mode(live=False)
-                try:
-                    self._sim_live_row.pack_forget()
-                except Exception:
-                    pass
+                QTimer.singleShot(0, self._sim_live_lbl.hide)
                 system.data_provider.disconnect()
             except Exception as exc:
-                q.put({"kind": "status", "text": f"ERROR: {exc}", "color": _t("RED")})
+                q.put({"kind":"status","text":f"ERROR: {exc}","color":_t("RED")})
             finally:
-                q.put({"kind": "done"})
+                q.put({"kind":"done"})
 
         self._run_thread = threading.Thread(target=run, daemon=True)
         self._run_thread.start()
@@ -1941,17 +2252,23 @@ class QuanterApp(tk.Tk):
     def _start_backtest(self):
         self._reset_stats()
         try:
-            start = datetime.strptime(self._bt_start.get().strip(), "%Y-%m-%d")
-            end   = datetime.strptime(self._bt_end.get().strip(),   "%Y-%m-%d")
+            start = datetime.strptime(self._bt_start_w.get_date().strip(), "%Y-%m-%d")
+            end   = datetime.strptime(self._bt_end_w.get_date().strip(),   "%Y-%m-%d")
         except ValueError:
             self._set_status("BAD DATE FORMAT", _t("RED"))
             return
 
-        data_src = self._data_src.get()
-        data_dir = self._data_dir_var.get().strip() if data_src == "file" else None
+        data_src = self._get_data_src()
+        data_dir = self._data_dir_edit.text().strip() if data_src == "file" else None
+        use_local_store = (data_src == "local")
         if data_src == "file" and not data_dir:
             self._set_status("SELECT A DATA DIRECTORY FIRST", _t("RED"))
             return
+        if use_local_store:
+            from execution.data_store import get_store
+            if not get_store().has_data(self._symbol):
+                self._set_status("NO LOCAL DATA — CLICK BOOTSTRAP FIRST", _t("RED"))
+                return
 
         self._stop_flag.clear()
         self._set_running(True)
@@ -1967,8 +2284,8 @@ class QuanterApp(tk.Tk):
             try:
                 from utils.backtester import Backtester
                 bt = Backtester(cfg, sim_balance=sim_bal, leverage=leverage,
-                                data_dir=data_dir)
-                q.put({"kind": "status", "text": "RUNNING BACKTEST…", "color": _t("ACCENT2")})
+                                data_dir=data_dir, use_local_store=use_local_store)
+                q.put({"kind":"status","text":"RUNNING BACKTEST…","color":_t("ACCENT2")})
                 results = bt.run_backtest(start, end)
                 if stop.is_set():
                     return
@@ -1984,14 +2301,23 @@ class QuanterApp(tk.Tk):
                     "lot_size":      r.get("lot_size"),
                     "trail_exit":    r.get("trail_exit"),
                     "trail_pnl_pts": r.get("trail_pnl_pts"),
-                    "kill_gate":     r.get("kill_gate", ""),
+                    "kill_gate":     r.get("kill_gate",""),
+                    # executed=True when the backtester actually simulated a
+                    # trade (not skipped by IN_TRADE or gate-kill).
+                    "executed":      r.get("executed", False),
+                    # pnl / balance_after are computed by the backtester
+                    # itself from the lot size actually used for that trade —
+                    # this is the single source of truth for P&L, replacing
+                    # the GUI's old independent (and inconsistent) re-calc.
+                    "pnl":           r.get("pnl"),
+                    "balance_after": r.get("balance_after"),
                 } for r in results]
-                q.put({"kind": "batch", "data": payload})
+                q.put({"kind":"batch","data":payload})
             except Exception as exc:
-                q.put({"kind": "status", "text": f"ERROR: {exc}", "color": _t("RED")})
+                q.put({"kind":"status","text":f"ERROR: {exc}","color":_t("RED")})
             finally:
-                q.put({"kind": "done"})
-                self.after(0, self._update_cache_label)
+                q.put({"kind":"done"})
+                QTimer.singleShot(0, self._update_cache_label)
 
         self._run_thread = threading.Thread(target=run, daemon=True)
         self._run_thread.start()

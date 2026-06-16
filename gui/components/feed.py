@@ -1,193 +1,144 @@
 """
 gui/components/feed.py
 ======================
-VirtualFeed — virtualised canvas table for trade signals.
+VirtualFeed — virtualised QAbstractScrollArea table for trade signals.
 
 Architecture
 ------------
-The feed uses a simple fixed-size deque buffer (MAX_ROWS=500).
-Rendering is purely canvas-based: only rows visible in the viewport
-are drawn each frame. This keeps performance flat regardless of history size.
+Uses a custom QWidget with QPainter for pixel-perfect virtualised rendering.
+Only rows visible in the viewport are drawn each frame — performance is flat
+regardless of history size (MAX_ROWS=500 hard cap).
 
 Scroll design
 -------------
-- Starts at TOP on startup (newest entries scroll INTO view as they arrive,
-  but user is not forcibly jumped to bottom)
-- Auto-follows bottom ONLY when the user has already scrolled to within
-  one viewport height of the end (i.e. they are "watching" new data arrive)
-- scrollregion is set EXACTLY to (0, 0, W, n*ROW_H) — no phantom space
-- yview fractions are computed AFTER scrollregion is set — never stale
-- Scrollbar is linked directly; no manual fraction arithmetic needed
+- Auto-follows bottom ONLY when the user is already near the bottom
+- Manual scroll disables auto-follow until user scrolls back to bottom
 """
 
 from __future__ import annotations
 
-import tkinter as tk
 from collections import deque
+from typing import Optional
 
-from gui.theme import _t, _tag, FONT_LABEL, FONT_SMALL
+from PyQt6.QtCore import Qt, QRect, QSize
+from PyQt6.QtGui import (
+    QColor, QFont, QFontMetrics, QPainter, QPen, QResizeEvent,
+    QWheelEvent,
+)
+from PyQt6.QtWidgets import (
+    QAbstractScrollArea, QFrame, QScrollBar, QSizePolicy, QWidget,
+)
 
-# ── Layout ────────────────────────────────────────────────────────────────────
-COL_WIDTHS = [130, 40, 80, 80, 80, 80, 80, 50, 110, 90]
-COL_HEADS  = ["TIME", "SIG", "ENTRY", "SL", "TP1", "TP2", "TP3",
-              "LOTS", "TRAIL EXIT", "GATE"]
+from gui.theme import _t, qfont
+
+# ── Layout ─────────────────────────────────────────────────────────────────────
+COL_WIDTHS = [125, 55, 38, 75, 75, 75, 75, 75, 48, 80, 100, 90]
+COL_HEADS  = ["TIME", "TYPE", "SIG", "ENTRY", "SL", "TP1", "TP2", "TP3",
+              "LOTS", "BAL", "TRAIL EXIT", "GATE"]
 ROW_H    = 22
-MAX_ROWS = 500   # hard cap — oldest rows evicted from front automatically
+HDR_H    = 28
+MAX_ROWS = 500
 
 
-class VirtualFeed(tk.Frame):
+class _FeedCanvas(QWidget):
+    """Raw painting surface — header + body rows."""
 
-    def __init__(self, parent: tk.Widget, **kwargs):
-        super().__init__(parent, bg=_t("BG"), **kwargs)
-        self._rows: deque = deque(maxlen=MAX_ROWS)
-        self._follow = True   # whether to auto-scroll to bottom on new rows
-        _tag(self, "bg")
+    def __init__(self, parent: "VirtualFeed"):
+        super().__init__(parent)
+        self._feed = parent
+        self.setFont(qfont(8))
 
-        # ── Header row ────────────────────────────────────────────────────────
-        hdr = tk.Canvas(self, bg=_t("BG3"), height=28, highlightthickness=0)
-        _tag(hdr, "canvas_bg3")
-        hdr.pack(fill="x")
-        self._hdr = hdr
-        self._draw_header()
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-        sep = tk.Frame(self, bg=_t("BORDER"), height=1)
-        _tag(sep, "border_line")
-        sep.pack(fill="x")
+        W = self.width()
+        rows = list(self._feed._rows)
+        n    = len(rows)
 
-        # ── Body ──────────────────────────────────────────────────────────────
-        body = tk.Frame(self, bg=_t("BG"))
-        _tag(body, "bg")
-        body.pack(fill="both", expand=True)
-
-        self._cv = tk.Canvas(body, bg=_t("BG"), highlightthickness=0)
-        _tag(self._cv, "canvas_w")
-        self._sb = tk.Scrollbar(body, orient="vertical", command=self._cv.yview)
-        _tag(self._sb, "scrollbar")
-        self._cv.configure(yscrollcommand=self._sb.set)
-        self._cv.pack(side="left", fill="both", expand=True)
-        self._sb.pack(side="right", fill="y")
-
-        self._cv.bind("<Configure>",  lambda e: self._redraw())
-        self._cv.bind("<MouseWheel>", self._on_wheel)
-        self._cv.bind("<Button-4>",   self._on_wheel)
-        self._cv.bind("<Button-5>",   self._on_wheel)
-
-        # Detect when user manually scrolls (disables auto-follow)
-        self._sb.bind("<ButtonPress-1>",   self._user_scrolled)
-        self._sb.bind("<B1-Motion>",       self._user_scrolled)
-        self._cv.bind("<MouseWheel>",      self._on_wheel)
-
-    # ── Public API ────────────────────────────────────────────────────────────
-
-    def recolour(self):
-        self._hdr.configure(bg=_t("BG3"))
-        self._draw_header()
-        self._cv.configure(bg=_t("BG"))
-        self._redraw()
-
-    def clear(self):
-        self._rows.clear()
-        self._follow = True
-        self._cv.yview_moveto(0.0)
-        self._redraw()
-
-    def add_row(self, r: dict):
-        self._rows.append(r)
-
-        # Update scrollregion FIRST so yview() returns correct fractions
-        n        = len(self._rows)
-        W        = max(self._cv.winfo_width(),  10)
-        H        = max(self._cv.winfo_height(), 10)
-        total_h  = n * ROW_H
-        self._cv.configure(scrollregion=(0, 0, W, max(total_h, H)))
-
-        # Auto-follow: only if we were already at or near the bottom
-        if self._follow:
-            self._cv.yview_moveto(1.0)
-
-        self._redraw()
-
-    # ── Internal ──────────────────────────────────────────────────────────────
-
-    def _draw_header(self):
-        self._hdr.delete("all")
+        # ── Header ──
+        painter.fillRect(0, 0, W, HDR_H, QColor(_t("BG3")))
+        painter.setFont(qfont(8, bold=True))
+        painter.setPen(QColor(_t("MUTED")))
         x = 4
         for head, w in zip(COL_HEADS, COL_WIDTHS):
-            self._hdr.create_text(x + 4, 14, text=head, anchor="w",
-                                  fill=_t("MUTED"),
-                                  font=("Courier New", 8, "bold"))
+            painter.drawText(x + 4, 0, w - 4, HDR_H,
+                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                             head)
             x += w
 
-    def _user_scrolled(self, event=None):
-        """User grabbed the scrollbar — disable auto-follow."""
-        self._follow = False
-
-    def _on_wheel(self, event):
-        delta = -1 if (event.num == 5 or event.delta < 0) else 1
-        self._cv.yview_scroll(-delta, "units")
-        # Re-enable auto-follow only when scrolled to the very bottom
-        yv = self._cv.yview()
-        self._follow = yv[1] >= 0.999
-        self._redraw()
-
-    def _redraw(self):
-        c = self._cv
-        c.delete("all")
-        W = max(c.winfo_width(),  10)
-        H = max(c.winfo_height(), 10)
-        n = len(self._rows)
+        # 1px separator
+        painter.fillRect(0, HDR_H, W, 1, QColor(_t("BORDER")))
 
         if n == 0:
-            c.configure(scrollregion=(0, 0, W, H))
-            c.create_text(W // 2, H // 2, text="No signals yet",
-                          fill=_t("MUTED"), font=FONT_LABEL)
+            painter.setFont(qfont(9))
+            painter.setPen(QColor(_t("MUTED")))
+            body_y = HDR_H + 1
+            body_h = self.height() - body_y
+            painter.drawText(0, body_y, W, body_h,
+                             Qt.AlignmentFlag.AlignCenter, "No signals yet")
             return
 
-        # Set scrollregion precisely — no phantom space
-        total_h = n * ROW_H
-        c.configure(scrollregion=(0, 0, W, total_h))
+        # ── Body rows (virtualised) ──
+        body_top = HDR_H + 1
+        scroll_y = self._feed._scroll_y
+        total_h  = n * ROW_H
+        viewport_h = self.height() - body_top
 
-        # Compute visible rows from current yview fractions
-        # yview() returns fractions of scrollregion — multiply by total_h
-        yv     = c.yview()
-        top_px = int(yv[0] * total_h)
-        bot_px = int(yv[1] * total_h)
+        first = max(0, scroll_y // ROW_H)
+        last  = min(n - 1, (scroll_y + viewport_h) // ROW_H + 1)
 
-        first = max(0,     top_px // ROW_H)
-        last  = min(n - 1, bot_px  // ROW_H + 1)
+        painter.setFont(qfont(8))
 
-        rows_list = list(self._rows)   # stable snapshot
         for idx in range(first, last + 1):
-            r        = rows_list[idx]
-            # y0 = pixel position of row top RELATIVE to canvas viewport top
-            y0       = idx * ROW_H - top_px
+            r   = rows[idx]
+            y0  = body_top + idx * ROW_H - scroll_y
+
             sig      = r.get("signal", "")
             is_trade = sig in ("BUY", "SELL")
 
-            # Row background (alternating)
-            row_bg = _t("BG2") if idx % 2 == 0 else _t("BG")
-            c.create_rectangle(0, y0, W, y0 + ROW_H, fill=row_bg, outline="")
+            # Row background
+            bg = _t("BG2") if idx % 2 == 0 else _t("BG")
+            painter.fillRect(0, y0, W, ROW_H, QColor(bg))
 
-            # 2px left edge tick for NO-TRADE rows with a kill gate
+            # Left-edge tick: green for trade signals, yellow for blocked cycles
             kill_label = r.get("kill_gate", "") or ""
-            if not is_trade and kill_label and kill_label != "G1·SESSION":
-                c.create_rectangle(0, y0, 2, y0 + ROW_H,
-                                   fill=_t("YELLOW"), outline="")
+            # "executed" is set explicitly for live rows (True = slot was free).
+            # Backtest rows don't set it, so fall back to lot_size presence.
+            _exec_flag = r.get("executed")
+            if _exec_flag is not None:
+                executed = bool(_exec_flag)
+            else:
+                executed = is_trade and r.get("lot_size") is not None
+            if executed:
+                painter.fillRect(0, y0, 3, ROW_H, QColor(_t("GREEN")))
+            elif is_trade:
+                painter.fillRect(0, y0, 3, ROW_H, QColor(_t("ACCENT")))
+            elif not is_trade and kill_label and kill_label != "G1·SESSION":
+                painter.fillRect(0, y0, 2, ROW_H, QColor(_t("YELLOW")))
 
-            # Signal cell
+            # Signal colour
             if sig == "BUY":
                 sig_col, sig_text = _t("GREEN"), "BUY"
             elif sig == "SELL":
-                sig_col, sig_text = _t("RED"),   "SELL"
+                sig_col, sig_text = _t("RED"), "SELL"
             else:
                 sig_col, sig_text = _t("MUTED"), "NT"
 
-            # Time cell
+            # Row type label — distinguishes signal from no-trade
+            if executed:
+                type_text, type_col = "TRADE", _t("GREEN")
+            elif is_trade:
+                type_text, type_col = "SIGNAL", _t("ACCENT")
+            else:
+                type_text, type_col = "SKIP", _t("MUTED")
+
+            # Time
             t = r.get("time", "")
             if hasattr(t, "strftime"):
                 t = t.strftime("%m-%d %H:%M")
 
-            # Trail exit cell
+            # Trail exit
             tp_pts = r.get("trail_pnl_pts")
             te     = r.get("trail_exit")
             if te and tp_pts is not None:
@@ -199,6 +150,12 @@ class VirtualFeed(tk.Frame):
             def fmt(key, dec=3, _r=r):
                 v = _r.get(key)
                 return f"{v:.{dec}f}" if v is not None else "—"
+
+            # Running account balance after this row (backtest: set by the
+            # backtester on every cycle; live: only meaningful once trades
+            # have been recorded). Blank for rows where it was never set.
+            bal = r.get("balance_after")
+            bal_str = f"${bal:,.0f}" if bal is not None else "—"
 
             # Gate cell
             opp = r.get("opp_count")
@@ -213,6 +170,7 @@ class VirtualFeed(tk.Frame):
 
             cells = [
                 (str(t),             _t("TEXT2")),
+                (type_text,          type_col),
                 (sig_text,           sig_col),
                 (fmt("entry"),       _t("TEXT")),
                 (fmt("stop_loss"),   _t("RED")    if is_trade else _t("MUTED")),
@@ -220,13 +178,108 @@ class VirtualFeed(tk.Frame):
                 (fmt("tp2"),         _t("GREEN")  if is_trade else _t("MUTED")),
                 (fmt("tp3"),         _t("GREEN")  if is_trade else _t("MUTED")),
                 (fmt("lot_size", 2), _t("ACCENT") if is_trade else _t("MUTED")),
+                (bal_str,            _t("TEXT2")  if bal is not None else _t("MUTED")),
                 (trail_str,          trail_col),
                 (gate_text,          gate_col),
             ]
 
             x = 4
-            for (text, col), w in zip(cells, COL_WIDTHS):
-                c.create_text(x + 4, y0 + ROW_H // 2,
-                              text=str(text)[:20], anchor="w",
-                              fill=col, font=FONT_SMALL)
-                x += w
+            for (text, col), cw in zip(cells, COL_WIDTHS):
+                painter.setPen(QColor(col))
+                painter.drawText(x + 4, y0, cw - 6, ROW_H,
+                                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                                 str(text)[:20])
+                x += cw
+
+        painter.end()
+
+    def sizeHint(self) -> QSize:
+        n = len(self._feed._rows)
+        return QSize(sum(COL_WIDTHS), HDR_H + 1 + max(n, 1) * ROW_H)
+
+
+class VirtualFeed(QFrame):
+    """Virtualised signal feed widget — drop-in replacement for the Tkinter version."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self._rows: deque = deque(maxlen=MAX_ROWS)
+        self._follow   = True
+        self._scroll_y = 0          # current vertical scroll offset in pixels
+
+        self._canvas = _FeedCanvas(self)
+        self._canvas.setMinimumHeight(HDR_H + 1)
+
+        self._vbar = QScrollBar(Qt.Orientation.Vertical, self)
+        self._vbar.setSingleStep(ROW_H)
+        self._vbar.setPageStep(ROW_H * 10)
+        self._vbar.valueChanged.connect(self._on_scrollbar)
+
+        self._layout_widgets()
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    # ── Layout ────────────────────────────────────────────────────────────────
+
+    def _layout_widgets(self):
+        """Position canvas and scrollbar manually (no layout manager needed)."""
+        pass
+
+    def resizeEvent(self, event: QResizeEvent):
+        W = self.width()
+        H = self.height()
+        sb_w = self._vbar.sizeHint().width()
+        self._canvas.setGeometry(0, 0, W - sb_w, H)
+        self._vbar.setGeometry(W - sb_w, 0, sb_w, H)
+        self._update_scrollbar()
+        self._canvas.update()
+
+    # ── Public API ────────────────────────────────────────────────────────────
+
+    def recolour(self):
+        self._canvas.update()
+
+    def clear(self):
+        self._rows.clear()
+        self._follow   = True
+        self._scroll_y = 0
+        self._update_scrollbar()
+        self._canvas.update()
+
+    def add_row(self, r: dict):
+        self._rows.append(r)
+        self._update_scrollbar()
+        if self._follow:
+            self._vbar.setValue(self._vbar.maximum())
+        self._canvas.update()
+
+    # ── Internal ──────────────────────────────────────────────────────────────
+
+    def _body_height(self) -> int:
+        return self._canvas.height() - HDR_H - 1
+
+    def _total_content_h(self) -> int:
+        return len(self._rows) * ROW_H
+
+    def _update_scrollbar(self):
+        body_h   = self._body_height()
+        content  = self._total_content_h()
+        maximum  = max(0, content - body_h)
+        self._vbar.setMaximum(maximum)
+        self._vbar.setPageStep(max(1, body_h))
+        self._scroll_y = min(self._scroll_y, maximum)
+
+    def _on_scrollbar(self, value: int):
+        body_h  = self._body_height()
+        content = self._total_content_h()
+        # Re-enable auto-follow only when truly at the bottom
+        at_bottom = (value >= self._vbar.maximum() - 2)
+        self._follow   = at_bottom
+        self._scroll_y = value
+        self._canvas.update()
+
+    def wheelEvent(self, event: QWheelEvent):
+        delta = -event.angleDelta().y() // 8    # pixels
+        new_val = max(0, min(self._vbar.maximum(), self._vbar.value() + delta))
+        self._vbar.setValue(new_val)
+        event.accept()

@@ -1,29 +1,25 @@
 """
 gui/components/broker_switcher.py
 ==================================
-BrokerSwitcherPanel — Tkinter widget for selecting the active MT5 broker.
-
-Use as a floating Toplevel (most common) or embed in a sidebar frame.
+BrokerSwitcherPanel — PyQt6 widget for selecting the active MT5 broker.
 
     from gui.components.broker_switcher import open_broker_switcher
     open_broker_switcher(parent=self, on_change=my_callback)
-
-After Apply & Save:
-  - active_broker is written to core/broker_paths.json
-  - On next launch the saved broker is restored automatically
-  - symbol suffix is applied to every MT5 data fetch and order
-
-INTEGRATION NOTES
------------------
-MT5DataProvider already calls active_profile().resolve_symbol() before every
-copy_rates_from_pos() call — so once you hit Apply & Save and restart the live
-session, data will flow using the correct broker symbol (e.g. XAUUSDm).
 """
 
+from __future__ import annotations
+
 import os
-import tkinter as tk
-from tkinter import filedialog
 from typing import Callable, Optional
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QFont
+from PyQt6.QtWidgets import (
+    QDialog, QDialogButtonBox, QFileDialog, QFrame,
+    QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QRadioButton, QScrollArea, QSizePolicy,
+    QVBoxLayout, QWidget,
+)
 
 from core.broker_profiles import (
     BROKER_PROFILES,
@@ -33,285 +29,352 @@ from core.broker_profiles import (
     set_active,
     save_overrides,
 )
-
-# ── Colours (matches Quanter dark theme) ──────────────────────────────────────
-_C = {
-    "BG":     "#0F0F14",
-    "BG2":    "#16161E",
-    "BG3":    "#1E1E2A",
-    "BORDER": "#2A2A3C",
-    "TEXT":   "#E0E0F0",
-    "TEXT2":  "#7A7A9A",
-    "ACCENT": "#6C8EF5",
-    "GREEN":  "#4CAF7D",
-    "RED":    "#F05050",
-    "YELLOW": "#E8C84A",
-}
-
-FT  = ("Consolas", 11, "bold")
-FL  = ("Consolas",  9)
-FS  = ("Consolas",  8)
-FB  = ("Consolas",  9, "bold")
-FM  = ("Consolas", 10, "bold")
+from gui.theme import _t, qfont
 
 
-class BrokerSwitcherPanel(tk.Frame):
+def _lbl(text: str, font=None, color_key: str = "TEXT2",
+         bold: bool = False, parent=None) -> QLabel:
+    lbl = QLabel(text, parent)
+    lbl.setFont(font or qfont(9, bold=bold))
+    lbl.setStyleSheet(f"color:{_t(color_key)};background:transparent;")
+    return lbl
+
+
+def _sep() -> QFrame:
+    f = QFrame()
+    f.setFrameShape(QFrame.Shape.HLine)
+    f.setStyleSheet(f"color:{_t('BORDER')};")
+    return f
+
+
+class BrokerSwitcherPanel(QWidget):
     """
     Embeddable panel.
 
     Parameters
     ----------
-    master    : Tk parent widget
+    parent    : Qt parent widget
     on_change : optional callback(profile: BrokerProfile) fired after Apply & Save
     """
 
-    def __init__(self, master, on_change: Optional[Callable] = None, **kw):
-        super().__init__(master, bg=_C["BG2"], **kw)
+    def __init__(self, parent=None, on_change: Optional[Callable] = None):
+        super().__init__(parent)
         self._on_change    = on_change
-        self._selected     = tk.StringVar(value=active_key())
-        self._path_vars:   dict = {}
-        self._suffix_vars: dict = {}
+        self._path_edits:   dict = {}
+        self._suffix_edits: dict = {}
+        self._radios:       dict = {}
+        self._selected_key: str  = active_key()
+        self.setStyleSheet(f"background:{_t('BG2')};")
         self._build()
 
     # ── Build ─────────────────────────────────────────────────────────────────
 
     def _build(self):
-        # Title
-        hdr = tk.Frame(self, bg=_C["BG2"])
-        hdr.pack(fill="x", padx=12, pady=(12, 4))
-        tk.Label(hdr, text="MT5 BROKER", font=FT,
-                 bg=_C["BG2"], fg=_C["ACCENT"]).pack(side="left")
-        tk.Label(hdr, text="  select terminal + symbol suffix", font=FS,
-                 bg=_C["BG2"], fg=_C["TEXT2"]).pack(side="left", pady=(2,0))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(8)
 
-        tk.Frame(self, bg=_C["BORDER"], height=1).pack(fill="x", padx=12, pady=4)
+        # Title row
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        t = _lbl("MT5 BROKER", qfont(11, bold=True), "ACCENT")
+        title_row.addWidget(t)
+        title_row.addWidget(_lbl("  select terminal + symbol suffix", qfont(8), "TEXT2"))
+        title_row.addStretch()
+        root.addLayout(title_row)
+        root.addWidget(_sep())
 
-        # Broker list
-        self._radio_frame = tk.Frame(self, bg=_C["BG2"])
-        self._radio_frame.pack(fill="x", padx=12, pady=2)
+        # Broker radio list
+        self._radio_container = QVBoxLayout()
+        self._radio_container.setSpacing(6)
+        root.addLayout(self._radio_container)
         self._rebuild_radios()
+        root.addWidget(_sep())
 
-        tk.Frame(self, bg=_C["BORDER"], height=1).pack(fill="x", padx=12, pady=8)
-
-        # Detail editor
-        self._detail_frame = tk.Frame(self, bg=_C["BG2"])
-        self._detail_frame.pack(fill="x", padx=12, pady=(0, 6))
+        # Detail editor (scrollable)
+        self._detail_frame = QWidget()
+        self._detail_frame.setStyleSheet(f"background:{_t('BG2')};")
+        self._detail_layout = QVBoxLayout(self._detail_frame)
+        self._detail_layout.setContentsMargins(0, 0, 0, 0)
+        self._detail_layout.setSpacing(6)
+        root.addWidget(self._detail_frame)
         self._refresh_detail()
 
-        # Status / apply row
-        tk.Frame(self, bg=_C["BORDER"], height=1).pack(fill="x", padx=12, pady=4)
-        btn_row = tk.Frame(self, bg=_C["BG2"])
-        btn_row.pack(fill="x", padx=12, pady=(4, 14))
+        root.addWidget(_sep())
 
-        tk.Button(
-            btn_row, text="✔  APPLY & SAVE",
-            font=FB, bg=_C["ACCENT"], fg=_C["BG"],
-            relief="flat", cursor="hand2", padx=12, pady=5,
-            command=self._apply,
-        ).pack(side="left")
+        # Apply row
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(12)
 
-        self._status_lbl = tk.Label(btn_row, text="", font=FS,
-                                    bg=_C["BG2"], fg=_C["GREEN"])
-        self._status_lbl.pack(side="left", padx=(12, 0))
+        self._apply_btn = QPushButton("✔  APPLY & SAVE")
+        self._apply_btn.setFont(qfont(9, bold=True))
+        self._apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._apply_btn.setStyleSheet(
+            f"QPushButton{{background:{_t('ACCENT')};color:{_t('BG')};"
+            f"border:none;border-radius:3px;padding:5px 14px;}}"
+            f"QPushButton:hover{{background:{_t('ACCENT2')};}}"
+        )
+        self._apply_btn.clicked.connect(self._apply)
+        btn_row.addWidget(self._apply_btn)
+
+        self._status_lbl = QLabel("")
+        self._status_lbl.setFont(qfont(8))
+        self._status_lbl.setStyleSheet(f"color:{_t('GREEN')};background:transparent;")
+        btn_row.addWidget(self._status_lbl)
+        btn_row.addStretch()
+        root.addLayout(btn_row)
 
     def _rebuild_radios(self):
-        for w in self._radio_frame.winfo_children():
-            w.destroy()
+        # Clear
+        while self._radio_container.count():
+            item = self._radio_container.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._radios.clear()
         cur = active_key()
+
         for key, profile in BROKER_PROFILES.items():
-            row = tk.Frame(self._radio_frame, bg=_C["BG2"])
-            row.pack(fill="x", pady=3)
+            row = QWidget()
+            row.setStyleSheet(f"background:{_t('BG2')};")
+            rl  = QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(8)
 
-            rb = tk.Radiobutton(
-                row, variable=self._selected, value=key,
-                text=f"  {profile.name}",
-                font=FL, bg=_C["BG2"], fg=_C["TEXT"],
-                selectcolor=_C["BG3"],
-                activebackground=_C["BG2"], activeforeground=_C["TEXT"],
-                command=self._refresh_detail,
+            rb = QRadioButton(f"  {profile.name}")
+            rb.setFont(qfont(9))
+            rb.setChecked(key == self._selected_key)
+            rb.setStyleSheet(
+                f"QRadioButton{{color:{_t('TEXT')};background:transparent;}}"
+                f"QRadioButton::indicator{{width:12px;height:12px;}}"
             )
-            rb.pack(side="left")
+            rb.toggled.connect(lambda checked, k=key: self._on_radio(checked, k))
+            self._radios[key] = rb
+            rl.addWidget(rb)
 
-            tk.Label(row, text="●", font=("Consolas", 9),
-                     bg=_C["BG2"], fg=profile.color).pack(side="left", padx=(4,0))
+            dot = QLabel("●")
+            dot.setFont(qfont(9))
+            dot.setStyleSheet(f"color:{profile.color};background:transparent;")
+            rl.addWidget(dot)
 
-            tk.Label(row, text=profile.description, font=FS,
-                     bg=_C["BG2"], fg=_C["TEXT2"]).pack(side="left", padx=(8,0))
+            desc = _lbl(profile.description, qfont(8), "TEXT2")
+            rl.addWidget(desc)
+            rl.addStretch()
 
             if key == cur:
-                tk.Label(row, text=" ACTIVE ", font=FS,
-                         bg=_C["GREEN"], fg=_C["BG"],
-                         padx=4).pack(side="right", padx=(0,4))
+                badge = QLabel(" ACTIVE ")
+                badge.setFont(qfont(8))
+                badge.setStyleSheet(
+                    f"background:{_t('GREEN')};color:{_t('BG')};"
+                    "padding:1px 4px;border-radius:2px;")
+                rl.addWidget(badge)
+
+            self._radio_container.addWidget(row)
+
+    def _on_radio(self, checked: bool, key: str):
+        if checked:
+            self._selected_key = key
+            self._refresh_detail()
 
     # ── Detail editor ─────────────────────────────────────────────────────────
 
-    def _refresh_detail(self, *_):
-        for w in self._detail_frame.winfo_children():
-            w.destroy()
+    def _refresh_detail(self):
+        # Clear
+        while self._detail_layout.count():
+            item = self._detail_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
 
-        key     = self._selected.get()
+        key     = self._selected_key
         profile = BROKER_PROFILES[key]
 
-        if key not in self._path_vars:
-            self._path_vars[key]   = tk.StringVar(value=profile.terminal_path or "")
-        if key not in self._suffix_vars:
-            self._suffix_vars[key] = tk.StringVar(value=profile.symbol_suffix)
+        # Ensure edit widgets exist
+        if key not in self._path_edits:
+            e = QLineEdit(profile.terminal_path or "")
+            e.setFont(qfont(8))
+            e.setStyleSheet(
+                f"background:{_t('BG3')};color:{_t('TEXT')};"
+                f"border:1px solid {_t('BORDER')};padding:3px 6px;border-radius:2px;")
+            self._path_edits[key] = e
 
-        path_var   = self._path_vars[key]
-        suffix_var = self._suffix_vars[key]
+        if key not in self._suffix_edits:
+            e = QLineEdit(profile.symbol_suffix)
+            e.setFont(qfont(10, bold=True))
+            e.setFixedWidth(60)
+            e.setStyleSheet(
+                f"background:{_t('BG3')};color:{profile.color};"
+                f"border:1px solid {_t('BORDER')};padding:3px 6px;border-radius:2px;")
+            self._suffix_edits[key] = e
 
-        # ── Terminal path row ─────────────────────────────────────────────────
-        pr = tk.Frame(self._detail_frame, bg=_C["BG2"])
-        pr.pack(fill="x", pady=(4, 3))
+        path_edit   = self._path_edits[key]
+        suffix_edit = self._suffix_edits[key]
 
-        tk.Label(pr, text="terminal64.exe:", font=FS,
-                 bg=_C["BG2"], fg=_C["TEXT2"], width=18, anchor="w").pack(side="left")
+        # ── Terminal path row ──
+        pr = QHBoxLayout()
+        pr.setSpacing(6)
+        pr.addWidget(_lbl("terminal64.exe:", qfont(8), "TEXT2"))
+        pr.addWidget(path_edit, 1)
+        browse_btn = QPushButton("Browse…")
+        browse_btn.setFont(qfont(8))
+        browse_btn.setFixedHeight(26)
+        browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        browse_btn.setStyleSheet(
+            f"QPushButton{{background:{_t('BORDER')};color:{_t('TEXT')};"
+            "border:none;padding:2px 8px;border-radius:2px;}"
+            f"QPushButton:hover{{background:{_t('BG3')};}}")
+        browse_btn.clicked.connect(lambda: self._browse(path_edit))
+        pr.addWidget(browse_btn)
+        pr.addWidget(_lbl("(blank = auto-detect)", qfont(8), "TEXT2"))
+        pr_w = QWidget()
+        pr_w.setStyleSheet("background:transparent;")
+        pr_w.setLayout(pr)
+        self._detail_layout.addWidget(pr_w)
 
-        tk.Entry(pr, textvariable=path_var, font=FS,
-                 bg=_C["BG3"], fg=_C["TEXT"], insertbackground=_C["TEXT"],
-                 relief="flat", width=40).pack(side="left", padx=(4,4))
+        # ── Symbol suffix row ──
+        sr = QHBoxLayout()
+        sr.setSpacing(6)
+        sr.addWidget(_lbl("symbol suffix:", qfont(8), "TEXT2"))
+        sr.addWidget(suffix_edit)
 
-        tk.Button(pr, text="Browse…", font=FS,
-                  bg=_C["BORDER"], fg=_C["TEXT"],
-                  relief="flat", cursor="hand2", padx=6,
-                  command=lambda pv=path_var: self._browse(pv)).pack(side="left")
+        auto_btn = QPushButton("⚡ Auto-detect")
+        auto_btn.setFont(qfont(8))
+        auto_btn.setFixedHeight(26)
+        auto_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        auto_btn.setStyleSheet(
+            f"QPushButton{{background:{_t('BG3')};color:{_t('ACCENT')};"
+            "border:none;padding:2px 8px;border-radius:2px;}"
+            f"QPushButton:hover{{color:{_t('ACCENT2')};}}")
+        auto_btn.clicked.connect(lambda: self._auto_detect(profile, suffix_edit))
+        sr.addWidget(auto_btn)
 
-        tk.Label(pr, text="(blank = auto-detect)", font=FS,
-                 bg=_C["BG2"], fg=_C["TEXT2"]).pack(side="left", padx=(8,0))
+        # Preview label
+        preview = QLabel()
+        preview.setFont(qfont(8))
+        preview.setStyleSheet(f"color:{_t('TEXT2')};background:transparent;")
+        sr.addWidget(preview)
+        sr.addStretch()
 
-        # ── Symbol suffix row ─────────────────────────────────────────────────
-        sr = tk.Frame(self._detail_frame, bg=_C["BG2"])
-        sr.pack(fill="x", pady=3)
-
-        tk.Label(sr, text="symbol suffix:", font=FS,
-                 bg=_C["BG2"], fg=_C["TEXT2"], width=18, anchor="w").pack(side="left")
-
-        tk.Entry(sr, textvariable=suffix_var, font=FM,
-                 bg=_C["BG3"], fg=profile.color,
-                 insertbackground=_C["TEXT"],
-                 relief="flat", width=5).pack(side="left", padx=(4,12))
-
-        # Live preview label
-        preview = tk.Label(sr, font=FS, bg=_C["BG2"], fg=_C["TEXT2"])
-        preview.pack(side="left")
-
-        def _update(*_):
-            sfx = suffix_var.get()
+        def _update():
+            sfx  = suffix_edit.text()
             syms = ["XAUUSD", "EURUSD", "GBPUSD"]
-            resolved = "   ".join(f"{s}→{s}{sfx}" for s in syms)
-            preview.config(text=resolved)
+            preview.setText("   ".join(f"{s}→{s}{sfx}" for s in syms))
 
-        suffix_var.trace_add("write", _update)
+        suffix_edit.textChanged.connect(lambda _: _update())
         _update()
 
-        # ── Important note about restart ──────────────────────────────────────
-        note = tk.Label(
-            self._detail_frame,
-            text="⚠  Stop and restart the live session after switching broker.",
-            font=FS, bg=_C["BG2"], fg=_C["YELLOW"],
-        )
-        note.pack(anchor="w", pady=(6, 0))
+        sr_w = QWidget()
+        sr_w.setStyleSheet("background:transparent;")
+        sr_w.setLayout(sr)
+        self._detail_layout.addWidget(sr_w)
+
+        # Warning note
+        note = _lbl("⚠  Stop and restart the live session after switching broker.",
+                    qfont(8), "YELLOW")
+        self._detail_layout.addWidget(note)
 
     # ── Apply / save ──────────────────────────────────────────────────────────
 
     def _apply(self):
-        import os
-        key     = self._selected.get()
+        key     = self._selected_key
         profile = BROKER_PROFILES[key]
 
-        # Write edits back into the live profile object
-        raw_path = self._path_vars.get(key, tk.StringVar()).get().strip()
-
-        # Validate path if one is given
+        raw_path = self._path_edits.get(key, QLineEdit()).text().strip()
         if raw_path and not os.path.isfile(raw_path):
-            self._status_lbl.config(
-                text=f"Path not found — leave blank for auto-detect",
-                fg=_C["RED"],
-            )
-            self.after(6000, lambda: self._status_lbl.config(text=""))
+            self._status_lbl.setStyleSheet(f"color:{_t('RED')};background:transparent;")
+            self._status_lbl.setText("Path not found — leave blank for auto-detect")
             return
 
         profile.terminal_path = raw_path or None
-        profile.symbol_suffix = self._suffix_vars.get(key, tk.StringVar()).get()
-
-        # Set active and persist EVERYTHING (including active_broker key)
+        profile.symbol_suffix = self._suffix_edits.get(key, QLineEdit()).text()
         set_active(key)
         save_overrides()
-
-        # Refresh ACTIVE badges
         self._rebuild_radios()
 
-        resolved = profile.resolve_symbol("XAUUSD")
+        resolved  = profile.resolve_symbol("XAUUSD")
         path_note = profile.terminal_path or "(auto-detect)"
-        self._status_lbl.config(
-            text=f"Saved  ·  {profile.name}  ·  XAUUSD → {resolved}  ·  {path_note}",
-            fg=_C["GREEN"],
-        )
-        self.after(6000, lambda: self._status_lbl.config(text=""))
+        self._status_lbl.setStyleSheet(f"color:{_t('GREEN')};background:transparent;")
+        self._status_lbl.setText(
+            f"Saved  ·  {profile.name}  ·  XAUUSD → {resolved}  ·  {path_note}")
 
         if self._on_change:
             self._on_change(profile)
 
-    def _browse(self, path_var: tk.StringVar):
-        path = filedialog.askopenfilename(
-            title     = "Select terminal64.exe",
-            filetypes = [("MT5 terminal", "terminal64.exe"), ("All files", "*.*")],
-            initialdir= "C:/Program Files",
+    def _browse(self, edit: QLineEdit):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select terminal64.exe",
+            "C:/Program Files",
+            "MT5 terminal (terminal64.exe);;All files (*.*)",
         )
         if path:
-            path_var.set(path)
+            edit.setText(path)
+
+    def _auto_detect(self, profile: "BrokerProfile", edit: QLineEdit):
+        try:
+            import MetaTrader5 as mt5
+            syms = mt5.symbols_get()
+            if not syms:
+                self._status_lbl.setStyleSheet(
+                    f"color:{_t('YELLOW')};background:transparent;")
+                self._status_lbl.setText(
+                    "Auto-detect: MT5 not connected — start the terminal first.")
+                return
+            available = [s.name for s in syms]
+            detected  = profile.auto_detect_suffix("XAUUSD", available)
+            if detected is not None:
+                edit.setText(detected)
+                label = f"'XAUUSD{detected}'" if detected else "'XAUUSD' (no suffix)"
+                self._status_lbl.setStyleSheet(
+                    f"color:{_t('GREEN')};background:transparent;")
+                self._status_lbl.setText(
+                    f"Auto-detected: {label}  ·  click Apply & Save to confirm")
+            else:
+                gold = [s for s in available if "XAU" in s.upper() or "GOLD" in s.upper()]
+                self._status_lbl.setStyleSheet(
+                    f"color:{_t('RED')};background:transparent;")
+                self._status_lbl.setText(
+                    f"Could not detect — available gold symbols: {gold}")
+        except Exception as exc:
+            self._status_lbl.setStyleSheet(f"color:{_t('RED')};background:transparent;")
+            self._status_lbl.setText(f"Auto-detect error: {exc}")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  Floating window helper
-# ─────────────────────────────────────────────────────────────────────────────
+# ── Floating window helper ─────────────────────────────────────────────────────
 
 def open_broker_switcher(
     parent=None,
     on_change: Optional[Callable] = None,
-) -> tk.Toplevel:
-    """Open the broker switcher as a floating window."""
-    win = tk.Toplevel(parent)
-    win.title("Quanter — MT5 Broker Switcher")
-    win.resizable(False, False)
-    win.configure(bg=_C["BG"])
+) -> QDialog:
+    """Open the broker switcher as a modal-ish floating dialog."""
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Quanter — MT5 Broker Switcher")
+    dlg.setModal(False)
+    dlg.setMinimumWidth(620)
+    dlg.setStyleSheet(f"background:{_t('BG')};")
 
-    bar = tk.Frame(win, bg=_C["BG3"])
-    bar.pack(fill="x")
-    tk.Label(bar, text="  ⚙  MT5 BROKER SWITCHER", font=FT,
-             bg=_C["BG3"], fg=_C["ACCENT"]).pack(side="left", padx=10, pady=8)
+    layout = QVBoxLayout(dlg)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
 
-    BrokerSwitcherPanel(win, on_change=on_change).pack(fill="both", expand=True)
+    # Title bar
+    bar = QWidget()
+    bar.setFixedHeight(40)
+    bar.setStyleSheet(f"background:{_t('BG3')};")
+    bl  = QHBoxLayout(bar)
+    bl.setContentsMargins(12, 0, 12, 0)
+    title = QLabel("  ⚙  MT5 BROKER SWITCHER")
+    title.setFont(qfont(11, bold=True))
+    title.setStyleSheet(f"color:{_t('ACCENT')};background:transparent;")
+    bl.addWidget(title)
+    layout.addWidget(bar)
 
-    win.update_idletasks()
-    w, h = win.winfo_width(), win.winfo_height()
+    panel = BrokerSwitcherPanel(dlg, on_change=on_change)
+    layout.addWidget(panel)
+
+    dlg.adjustSize()
     if parent:
-        px = parent.winfo_rootx() + parent.winfo_width()  // 2 - w // 2
-        py = parent.winfo_rooty() + parent.winfo_height() // 2 - h // 2
-    else:
-        px = (win.winfo_screenwidth()  - w) // 2
-        py = (win.winfo_screenheight() - h) // 2
-    win.geometry(f"+{px}+{py}")
-    win.lift()
-    win.focus_force()
-    return win
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  Standalone preview
-# ─────────────────────────────────────────────────────────────────────────────
-
-if __name__ == "__main__":
-    import sys
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-
-    root = tk.Tk()
-    root.title("Broker Switcher preview")
-    root.configure(bg="#0F0F14")
-    root.resizable(False, False)
-
-    def _cb(profile):
-        print(f"Selected: {profile.name}  |  XAUUSD → {profile.resolve_symbol('XAUUSD')}")
-
-    BrokerSwitcherPanel(root, on_change=_cb).pack(fill="both", expand=True, padx=2, pady=2)
-    root.mainloop()
+        geo  = parent.geometry()
+        dlg.move(geo.center().x() - dlg.width() // 2,
+                 geo.center().y() - dlg.height() // 2)
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+    return dlg

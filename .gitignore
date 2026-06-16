@@ -1,48 +1,49 @@
-# Python
+# ── Python ───────────────────────────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *.pyo
 *.pyd
 .Python
-*.egg
 *.egg-info/
 dist/
 build/
-eggs/
-parts/
-var/
-sdist/
-develop-eggs/
-.installed.cfg
-lib/
-lib64/
+*.egg
+.eggs/
 
-# Virtual environments
+# ── Virtual environment ───────────────────────────────────────────────────────
 venv/
-env/
 .venv/
+env/
 .env/
 
-# Logs
-logs/
-*.log
+# ── Runtime data (never commit) ───────────────────────────────────────────────
+# Cycle telemetry — can reach hundreds of MB
+data/cycle_log.jsonl
+data/bayes_history.jsonl
 
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
+# Session logs (broker-namespaced; written at runtime)
+data/sessions/
 
-# OS
+# Trade log
+logs/trade_log.jsonl
+
+# Bayesian priors (regenerated from history on startup)
+logs/bayes_priors.json
+
+# Legacy session logs that were previously written inside gui/
+gui/session_log_*.jsonl
+
+# ── MT5 / broker artefacts ────────────────────────────────────────────────────
+*.ex5
+*.set
+
+# ── OS artefacts ─────────────────────────────────────────────────────────────
 .DS_Store
 Thumbs.db
+desktop.ini
 
-# MT5 / trading
-*.set
-*.ex5
-*.mq5
-
-# Secrets (never commit credentials)
-.env
-secrets.py
-config_local.py
+# ── IDE ───────────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace

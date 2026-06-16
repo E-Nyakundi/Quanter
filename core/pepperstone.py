@@ -186,3 +186,50 @@ def latency_seconds(symbol: str, spike: bool = False) -> float:
     env = get_env(symbol)
     ms  = env["LATENCY_SPIKE_MS"] if spike else env["LATENCY_MS"]
     return ms / 1000.0
+
+
+def build_fake_symbol_info(symbol: str, config: Any = None):
+    """
+    Synthesize an MT5 symbol_info-shaped object for backtests that have no
+    live MT5 connection (file-mode / local-store backtests).
+
+    WHY THIS EXISTS
+    ----------------
+    RiskManager.calculate_lot_size() and ScalpEngine._calc_scalp_lots() both
+    guard against symbol_info being None by silently returning a fixed lot
+    size (volume_min, e.g. 0.01) instead of computing real fixed-fractional
+    risk sizing. _HistoricalDataProvider.get_symbol_info() used to return
+    None whenever file_mode=True (CSV and local-store backtests both use
+    file_mode=True), which meant EVERY backtest trade used a hardcoded 0.01
+    lots — completely ignoring account balance, risk %, and SL distance.
+    This is why backtest lot sizing looked frozen/"broken" regardless of
+    the risk slider or how much the simulated balance had grown.
+
+    All fields are derived from BROKER_ENV so the simulated lot size matches
+    what a real Pepperstone Razor account would compute for the same entry,
+    SL, balance, and risk % — consistent with the live MT5DataProvider path.
+
+    Returns an object exposing exactly the attributes the risk-sizing code
+    reads: point, trade_tick_size, trade_tick_value, volume_step,
+    volume_min, volume_max.
+    """
+    from types import SimpleNamespace
+
+    env  = get_env(symbol)
+    mode = getattr(config, "MODE", "scalp") if config is not None else "scalp"
+
+    if mode in ("scalp", "funded"):
+        # Mirrors the live cap ScalpEngine/TradeExecutor would respect.
+        vol_max = getattr(config, "SCALP_MAX_LOTS", 10.0) if config is not None else 10.0
+    else:
+        # Swing-mode risk sizing rarely approaches this; generic retail cap.
+        vol_max = 100.0
+
+    return SimpleNamespace(
+        point            = env["POINT"],
+        trade_tick_size  = env["POINT"],
+        trade_tick_value = env["PIP_VALUE_USD"],
+        volume_step      = env["LOT_STEP"],
+        volume_min       = env["MIN_LOT"],
+        volume_max       = vol_max,
+    )

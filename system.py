@@ -14,7 +14,13 @@ MODE ROUTING
   scalp  →  Dedicated ScalpEngine pipeline (M1 entry, M15 trend HTF).
              ScalpEngine owns all 7 gates internally.  The swing modules are
              NOT called in scalp mode — the pipelines are fully independent.
-             Max lot size hard-capped at 0.01.
+
+  funded →  Prop-firm / funded-account mode.  Uses FundedEngine, which is a
+             thin wrapper around ScalpEngine with two additional hard gates:
+               GF1·DAILY_DD   — daily drawdown < config.FUNDED_MAX_DAILY_DD_PCT
+               GF2·ALLTIME_DD — all-time drawdown < config.FUNDED_MAX_ALLTIME_DD_PCT
+             Both limits are enforced per-cycle BEFORE signal generation.
+             Risk sizing uses config.FUNDED_RISK_PERCENT.
 
 Each mode:
   1. Fetches multi-timeframe data from MT5 (timeframes differ by mode)
@@ -50,15 +56,18 @@ from core.telemetry import (
     CycleTelemetry, flush_telemetry,
     GATE_SESSION, GATE_HTF, GATE_ASIAN, GATE_SWEEP, GATE_SWEEP_BIAS,
     GATE_DISP, GATE_OB, GATE_ENTRY, GATE_RISK, GATE_DATA,
+    GATE_FUNDED_DD_DAILY, GATE_FUNDED_DD_ALLTIME,
 )
 
-from engine.market_structure  import MarketStructureEngine
-from engine.liquidity         import LiquidityDetector
-from engine.sweep             import SweepDetector
-from engine.displacement      import DisplacementDetector
-from engine.entry             import EntryEngine
-from engine.risk              import RiskManager
-from engine.scalp_engine      import ScalpEngine
+# ── Engine imports (all from subpackages; old flat paths still work via __init__) ──
+from engine.swing.market_structure  import MarketStructureEngine
+from engine.swing.liquidity         import LiquidityDetector
+from engine.swing.sweep             import SweepDetector
+from engine.swing.displacement      import DisplacementDetector
+from engine.swing.entry             import EntryEngine
+from engine.shared.risk             import RiskManager
+from engine.scalp.scalp_engine      import ScalpEngine
+from engine.funded.funded_engine    import FundedEngine
 
 from execution.data_provider  import MT5DataProvider
 from execution.executor       import TradeExecutor
@@ -79,10 +88,15 @@ class ICTSMCSystem:
         self.data_provider  = MT5DataProvider(config)
         self.risk_manager   = RiskManager(config)
 
-        # Scalp pipeline (instantiated first so executor can hold the reference)
+        # Scalp pipeline
         self.scalp_engine   = ScalpEngine(config)
 
-        # Shared components (trade_executor receives scalp_engine for edge tracking)
+        # Funded pipeline (wraps ScalpEngine internally)
+        self.funded_engine  = FundedEngine(config)
+
+        # Shared executor — passes scalp_engine for edge tracking.
+        # Funded mode also proxies edge results through scalp_engine via
+        # FundedEngine.record_trade_result().
         self.trade_executor = TradeExecutor(config, engine=self.scalp_engine)
 
         # Swing pipeline
@@ -94,6 +108,12 @@ class ICTSMCSystem:
 
         # Session filter (shared by live and backtest)
         self.session_filter = SessionFilter()
+
+        # Funded balance tracking — updated each cycle from MT5 account info.
+        # The GUI may also write to these attributes directly.
+        self._funded_alltime_start_bal: float = 0.0
+        self._funded_daily_start_bal:   float = 0.0
+        self._funded_last_day:          int   = -1  # day-of-year for reset detection
 
     # ── Main cycle ────────────────────────────────────────────────────────────
 
@@ -127,13 +147,9 @@ class ICTSMCSystem:
         self.log.info(sep)
 
         # ── Gate 1: Session filter ────────────────────────────────────────────
-        # Session mode is read fresh each cycle from config so the GUI can
-        # update it without restarting.
         session_mode = getattr(self.config, "SESSION_MODE", SESSION_LONDON_NY)
         self.session_filter = SessionFilter(mode=session_mode)
 
-        # 24HR mode: only broker weekend is blocked (SessionFilter handles it).
-        # LONDON_NY / ALL_SESSIONS: delegate to SessionFilter.is_tradeable().
         if not self.session_filter.is_tradeable(now):
             reason = self.session_filter.reason(now)
             self.log.info(reason)
@@ -160,6 +176,8 @@ class ICTSMCSystem:
         # ── Route by mode ─────────────────────────────────────────────────────
         if self.config.MODE == "scalp":
             signal = self._run_scalp_pipeline(data, telem)
+        elif self.config.MODE == "funded":
+            signal = self._run_funded_pipeline(data, telem, now)
         else:
             signal = self._run_swing_pipeline(data, telem)
 
@@ -169,7 +187,14 @@ class ICTSMCSystem:
         if signal.signal in ("BUY", "SELL"):
             self._print_signal(signal)
             if self.auto_exec:
-                self.trade_executor.send_order(signal)
+                order_placed = self.trade_executor.send_order(signal)
+                # Surface the result so the GUI can set executed=True immediately
+                # and push to the positions panel without waiting for the 3s poll.
+                telem.order_placed = order_placed
+            else:
+                telem.order_placed = False
+        else:
+            telem.order_placed = False
 
         flush_telemetry(telem)
         return signal, telem
@@ -204,44 +229,84 @@ class ICTSMCSystem:
             symbol_info=symbol_info,
         )
 
-        # ScalpEngine embeds gate outcomes in the reason string.
-        # Parse the key indicators from it to populate telem.
-        reason = signal.reason or ""
+        self._populate_scalp_telem(signal, telem)
+        return signal
 
-        # M15 trend (gate 1 in scalp)
-        if "M15 trend" in reason or "micro-trend" in reason.lower():
-            telem.gates["m15_trend"] = "bullish" if "bullish" in reason.lower() else "bearish"
-        if "NO TRADE" in signal.signal:
-            # Map reason keywords to gate IDs
-            # FIX 1.3: SESSION must be first so out-of-hours kills don't fall
-            # through to the generic G?·SCALP label.
-            if "SESSION" in reason or "session" in reason.lower():
-                telem.kill(GATE_SESSION)
-            elif "trend" in reason.lower() or "M15" in reason:
-                from core.telemetry import GATE_SCALP_TREND
-                telem.gates["m15_trend"] = "none"
-                telem.kill(GATE_SCALP_TREND)
-            elif "BOS" in reason:
-                from core.telemetry import GATE_SCALP_BOS
-                telem.gates["m5_bos_valid"] = False
-                telem.kill(GATE_SCALP_BOS)
-            elif "consolidat" in reason.lower():
-                from core.telemetry import GATE_SCALP_CONS
-                telem.gates["cons_valid"] = False
-                telem.kill(GATE_SCALP_CONS)
-            elif "pullback" in reason.lower():
-                from core.telemetry import GATE_SCALP_PULL
-                telem.kill(GATE_SCALP_PULL)
-            elif "breakout" in reason.lower():
-                from core.telemetry import GATE_SCALP_BREAK
-                telem.kill(GATE_SCALP_BREAK)
-            elif "volatil" in reason.lower():
-                telem.kill("G5·VOL")
-            elif "Path A" in reason or "Path B" in reason:
-                pass  # both paths failed — no specific gate
+    # ── Funded pipeline ───────────────────────────────────────────────────────
+
+    def _run_funded_pipeline(
+        self, data, telem: CycleTelemetry, now: datetime
+    ) -> TradeSignal:
+        """
+        Funded-account pipeline.
+
+        Gate order:
+          GF1 — Daily drawdown limit check
+          GF2 — All-time drawdown limit check
+          [then delegates to ScalpEngine signal gates via FundedEngine]
+
+        Balance tracking:
+          _funded_alltime_start_bal is set once on first funded cycle (or when
+          the GUI initialises a challenge).
+          _funded_daily_start_bal resets at the start of each new calendar day
+          (Nairobi time).
+        """
+        # Data layout is identical to scalp (same TFs in funded mode).
+        df_m15 = data["H4"]
+        df_m5  = data["M15"]
+        df_m1  = data["M1"]
+
+        assert len(df_m15) > 0 and len(df_m5) > 0, \
+            "Funded data fetch returned empty frames"
+
+        balance     = self.data_provider.get_account_balance()
+        symbol_info = self.data_provider.get_symbol_info()
+
+        # ── Initialise balance anchors on first funded cycle ──────────────────
+        if self._funded_alltime_start_bal <= 0.0:
+            self._funded_alltime_start_bal = balance
+            self.log.info(
+                f"  [FUNDED] All-time start balance initialised: "
+                f"${balance:,.2f}"
+            )
+
+        # ── Daily reset at NBI day boundary ──────────────────────────────────
+        day_of_year = now.timetuple().tm_yday
+        if self._funded_last_day != day_of_year:
+            self._funded_daily_start_bal = balance
+            self._funded_last_day        = day_of_year
+            self.log.info(
+                f"  [FUNDED] Daily start balance reset: ${balance:,.2f} "
+                f"(NBI day {day_of_year})"
+            )
+
+        # ── Gate GF1 / GF2: drawdown limits ──────────────────────────────────
+        ok, reason, daily_dd, alltime_dd = self.funded_engine.check_drawdown_limits(
+            balance           = balance,
+            daily_start_bal   = self._funded_daily_start_bal,
+            alltime_start_bal = self._funded_alltime_start_bal,
+        )
+
+        telem.gates["funded_daily_dd"]   = round(daily_dd, 3)
+        telem.gates["funded_alltime_dd"] = round(alltime_dd, 3)
+
+        if not ok:
+            if "Daily" in reason:
+                telem.kill(GATE_FUNDED_DD_DAILY)
             else:
-                telem.kill("G?·SCALP")
+                telem.kill(GATE_FUNDED_DD_ALLTIME)
+            return TradeSignal("NO TRADE", reason)
 
+        # ── Signal generation via FundedEngine → ScalpEngine ─────────────────
+        signal = self.funded_engine.run_funded_cycle(
+            df_m15=df_m15,
+            df_m5=df_m5,
+            df_m1=df_m1,
+            balance=balance,
+            symbol_info=symbol_info,
+        )
+
+        self._populate_scalp_telem(signal, telem)
         return signal
 
     # ── Swing pipeline ────────────────────────────────────────────────────────
@@ -364,6 +429,46 @@ class ICTSMCSystem:
             tp3=tp3,
             lot_size=lot_size,
         )
+
+    # ── Shared: populate scalp/funded telemetry ───────────────────────────────
+
+    def _populate_scalp_telem(self, signal: TradeSignal, telem: CycleTelemetry) -> None:
+        """
+        Parse ScalpEngine reason string to populate telem gate fields.
+        Used by both scalp and funded pipelines (identical signal format).
+        """
+        reason = signal.reason or ""
+
+        if "M15 trend" in reason or "micro-trend" in reason.lower():
+            telem.gates["m15_trend"] = "bullish" if "bullish" in reason.lower() else "bearish"
+
+        if "NO TRADE" in signal.signal:
+            if "SESSION" in reason or "session" in reason.lower():
+                telem.kill(GATE_SESSION)
+            elif "trend" in reason.lower() or "M15" in reason:
+                from core.telemetry import GATE_SCALP_TREND
+                telem.gates["m15_trend"] = "none"
+                telem.kill(GATE_SCALP_TREND)
+            elif "BOS" in reason:
+                from core.telemetry import GATE_SCALP_BOS
+                telem.gates["m5_bos_valid"] = False
+                telem.kill(GATE_SCALP_BOS)
+            elif "consolidat" in reason.lower():
+                from core.telemetry import GATE_SCALP_CONS
+                telem.gates["cons_valid"] = False
+                telem.kill(GATE_SCALP_CONS)
+            elif "pullback" in reason.lower():
+                from core.telemetry import GATE_SCALP_PULL
+                telem.kill(GATE_SCALP_PULL)
+            elif "breakout" in reason.lower():
+                from core.telemetry import GATE_SCALP_BREAK
+                telem.kill(GATE_SCALP_BREAK)
+            elif "volatil" in reason.lower():
+                telem.kill("G5·VOL")
+            elif "Path A" in reason or "Path B" in reason:
+                pass
+            else:
+                telem.kill("G?·SCALP")
 
     # ── Public entry points ───────────────────────────────────────────────────
 

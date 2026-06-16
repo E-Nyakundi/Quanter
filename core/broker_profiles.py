@@ -64,9 +64,48 @@ class BrokerProfile:
             s = s[: -len(self.symbol_suffix)]
         return s
 
+    def auto_detect_suffix(self, canonical: str, available_symbols: list) -> str | None:
+        """
+        Given the canonical name (e.g. 'XAUUSD') and the list of symbol
+        names the connected terminal actually has, find the one that matches
+        canonical + some suffix (or prefix) and return just the suffix.
+
+        Returns the detected suffix string (may be empty string for no suffix),
+        or None if no match could be found at all.
+
+        Examples:
+            available = ['XAUUSD', 'XAUUSD-F', 'XAUUSDm', ...]
+            canonical = 'XAUUSD'
+            → tries exact first ('XAUUSD' found → suffix '')
+            → if not found, tries each available name that starts with canonical
+              and returns the trailing part as the suffix.
+        """
+        # Exact match first (no suffix case)
+        if canonical in available_symbols:
+            return ""
+        # Try all symbols that start with the canonical root
+        candidates = [s for s in available_symbols if s.startswith(canonical)]
+        if not candidates:
+            return None
+        # Prefer the shortest suffix (closest to the canonical name)
+        candidates.sort(key=len)
+        best = candidates[0]
+        return best[len(canonical):]
+
+    def session_log_path(self) -> str:
+        """
+        Per-broker session log path.
+        Moved out of gui/ into data/sessions/<broker>/ so runtime data is
+        never inside the package directory and is excluded by .gitignore.
+        Returns an absolute-ready relative path: data/sessions/<key>/session_log.jsonl
+        """
+        return os.path.join("data", "sessions", self.key, "session_log.jsonl")
+
     def session_log_name(self) -> str:
-        """Per-broker session log so dual instances never write the same file."""
-        return f"session_log_{self.key}.jsonl"
+        """Legacy alias — kept for any code that still calls this method.
+        New code should use session_log_path() instead.
+        """
+        return self.session_log_path()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -110,6 +110,10 @@ GATE_SCALP_PULL  = "G4·PULLBACK"
 GATE_SCALP_CONS  = "G3·CONS"
 GATE_SCALP_BREAK = "G4·BREAK"
 
+# Funded-specific gate IDs
+GATE_FUNDED_DD_DAILY   = "GF1·DAILY_DD"
+GATE_FUNDED_DD_ALLTIME = "GF2·ALLTIME_DD"
+
 
 @dataclass
 class CycleTelemetry:
@@ -143,6 +147,9 @@ class CycleTelemetry:
         "m15_trend":    None,
         "m5_bos_valid": None,
         "cons_valid":   None,
+        # funded-only
+        "funded_daily_dd":   None,
+        "funded_alltime_dd": None,
     })
 
     signal_data: Dict[str, Any] = field(default_factory=lambda: {
@@ -216,10 +223,51 @@ class CycleTelemetry:
 #  JSONL PERSISTENCE
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Maximum age of cycle log entries to keep (days).
+# Lines older than this are pruned on each flush (every ~15s in scalp mode).
+# At ~2KB per JSONL line and ~4 cycles/min, 7 days ≈ 80MB — manageable.
+# Set to 0 or None to disable rotation.
+CYCLE_LOG_MAX_DAYS: int = 7
+
+
+def _rotate_cycle_log(log_file: str, max_days: int) -> None:
+    """
+    Remove lines from cycle_log.jsonl that are older than max_days.
+    Called once per flush; silently skips on any I/O or parse error.
+    Rotation is done in-place: reads all lines, filters, rewrites.
+    This is safe for a single-writer process (the trading loop).
+    """
+    if not max_days or not os.path.exists(log_file):
+        return
+    try:
+        cutoff = datetime.now(NAIROBI_TZ).timestamp() - max_days * 86400
+        kept: list = []
+        with open(log_file, encoding="utf-8") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                    ts_str = obj.get("ts", "")
+                    # Parse ISO timestamp; keep if we cannot parse (safety net)
+                    from datetime import datetime as _dt
+                    ts = _dt.fromisoformat(ts_str).timestamp()
+                    if ts >= cutoff:
+                        kept.append(raw)
+                except Exception:
+                    kept.append(raw)  # keep unparseable lines
+        with open(log_file, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(kept) + ("\n" if kept else ""))
+    except Exception:
+        pass  # rotation failure must never crash the trading loop
+
+
 def flush_telemetry(telem: CycleTelemetry, log_file: str = _LOG_FILE) -> None:
     """
     Append one JSON line to the cycle log.
     Creates the data/ directory if it does not exist.
+    Rotates old entries (> CYCLE_LOG_MAX_DAYS days) every flush.
     Silently swallows I/O errors so a write failure never crashes the trading loop.
     """
     try:
@@ -227,6 +275,8 @@ def flush_telemetry(telem: CycleTelemetry, log_file: str = _LOG_FILE) -> None:
         line = json.dumps(telem.to_dict(), default=str)
         with open(log_file, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+        # Rotate after writing so the freshly-written line is always kept.
+        _rotate_cycle_log(log_file, CYCLE_LOG_MAX_DAYS)
     except Exception:
         pass  # never let logging kill the loop
 

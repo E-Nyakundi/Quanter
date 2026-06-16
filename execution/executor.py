@@ -46,7 +46,12 @@ NAIROBI_TZ = timezone(timedelta(hours=3))
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 MAX_CONCURRENT       = 3       # max simultaneous open positions (GUI overrides)
-OPP_SIGNAL_THRESHOLD = 5       # consecutive opposing signals → exit
+OPP_SIGNAL_THRESHOLD  = 5       # consecutive opposing signals → exit (fallback)
+# Momentum-weighted exit: each opposing signal contributes a weight based on
+# how quickly it arrived.  Fast bursts of opp signals score higher.
+# If the cumulative momentum score crosses MOMENTUM_EXIT_SCORE, exit early.
+MOMENTUM_EXIT_SCORE   = 3.0    # weighted score to trigger early momentum exit
+MOMENTUM_DECAY        = 0.6    # decay applied to score each aligned signal
 BUCKET_SIZE          = 5.0     # pts — entry de-duplication bucket
 FIXED_10_TARGET_USD  = 10.0    # fixed profit target USD (GUI overrides)
 
@@ -55,13 +60,15 @@ FIXED_10_TARGET_USD  = 10.0    # fixed profit target USD (GUI overrides)
 # tracks price from the profit side, only ever moving in the favourable
 # direction.  It fires on a genuine reversal, not noise.
 TRAIL_TP_ACTIVATE_MULT = 1.0   # activate after 1× trail_gap in profit
-TRAIL_TP_GAP_MULT      = 0.5   # profit-side level sits 0.5× trail_gap from peak
+# TP deflection: sits TRAIL_TP_GAP_MULT × trail_gap from the running PEAK.
+# A larger multiplier means the TP is further from price (less noise-sensitive).
+TRAIL_TP_GAP_MULT      = 1.2   # 1.2× trail_gap from peak — enough buffer vs noise
 
 # Expanding-gap parameters:
-# Once profit >= EXPAND_GAP_THRESHOLD_MULT × trail_gap, widen the trailing
-# gap to EXPAND_GAP_MULT × normal gap to reduce premature exits on momentum.
-EXPAND_GAP_THRESHOLD_MULT = 1.5   # profit at which gap widens
-EXPAND_GAP_MULT           = 1.6   # expanded gap multiplier
+# Once profit >= EXPAND_GAP_THRESHOLD_MULT × ACTIVATE threshold, widen
+# the trailing gap so momentum trades aren't stopped out prematurely.
+EXPAND_GAP_THRESHOLD_MULT = 2.5   # expand after 2.5× activation threshold in profit
+EXPAND_GAP_MULT           = 1.8   # expanded gap multiplier (more room for runners)
 
 
 class _TradeRecord:
@@ -83,6 +90,8 @@ class _TradeRecord:
         self.aligned_signals   = 0
         self.opp_signals       = 0
         self.opp_streak        = 0     # consecutive opposing signals
+        self.momentum_score    = 0.0   # weighted momentum pressure score
+        self._last_opp_time: Optional[datetime] = None  # time of last opp signal
         self.exit_price  : Optional[float]    = None
         self.exit_time   : Optional[datetime] = None
         self.exit_reason : str = "unknown"
@@ -97,15 +106,38 @@ class _TradeRecord:
         else:
             self.max_unreal_dd = min(self.max_unreal_dd, profit)
 
-    def observe_signal(self, sig: str) -> int:
-        """Update aligned/opp counters. Returns current opp_streak."""
+    def observe_signal(self, sig: str) -> tuple:
+        """
+        Update aligned/opp counters and momentum score.
+
+        Momentum scoring:
+          - Each opposing signal adds a weight.  Signals arriving quickly
+            after each other (< 30 s) score higher (1.5×) — rapid flips
+            indicate genuine momentum shift, not noise.
+          - Each aligned signal decays the score by MOMENTUM_DECAY.
+
+        Returns:
+            (opp_streak, momentum_score) tuple
+        """
+        now = datetime.now(NAIROBI_TZ)
         if sig == self.direction:
             self.aligned_signals += 1
             self.opp_streak = 0
+            # Decay momentum score on aligned signal
+            self.momentum_score = max(0.0, self.momentum_score * MOMENTUM_DECAY)
+            self._last_opp_time = None
         elif sig in ("BUY", "SELL"):
             self.opp_signals += 1
             self.opp_streak  += 1
-        return self.opp_streak
+            # Weight by recency: rapid successive opp signals score higher
+            weight = 1.0
+            if self._last_opp_time is not None:
+                elapsed = (now - self._last_opp_time).total_seconds()
+                if elapsed < 30:
+                    weight = 1.5   # fast burst — strong momentum signal
+            self.momentum_score += weight
+            self._last_opp_time  = now
+        return self.opp_streak, self.momentum_score
 
     def to_dict(self) -> dict:
         dur = None
@@ -134,6 +166,7 @@ class _TradeRecord:
             "aligned_signals":   self.aligned_signals,
             "opp_signals":       self.opp_signals,
             "opp_streak_at_exit":self.opp_streak,
+            "momentum_score_at_exit": round(self.momentum_score, 3),
         }
 
 
@@ -202,17 +235,22 @@ class TradeExecutor:
             return closed
         with self._lock:
             for ticket, rec in list(self._active.items()):
-                streak = rec.observe_signal(sig)
+                streak, m_score = rec.observe_signal(sig)
                 self.log.debug(
                     f"  OPP tracker #{ticket} dir={rec.direction} "
-                    f"incoming={sig} streak={streak}/{OPP_SIGNAL_THRESHOLD}"
+                    f"incoming={sig} streak={streak}/{OPP_SIGNAL_THRESHOLD} "
+                    f"momentum={m_score:.2f}/{MOMENTUM_EXIT_SCORE}"
                 )
-                if streak >= OPP_SIGNAL_THRESHOLD:
+                # Exit if raw streak threshold OR momentum score crossed
+                momentum_exit = m_score >= MOMENTUM_EXIT_SCORE
+                streak_exit   = streak  >= OPP_SIGNAL_THRESHOLD
+                if momentum_exit or streak_exit:
+                    reason = "momentum_exit" if momentum_exit else "opp_signal_rule"
                     self.log.info(
-                        f"  🔄 OPP-EXIT #{ticket} | {OPP_SIGNAL_THRESHOLD} consecutive "
-                        f"{'SELL' if rec.direction=='BUY' else 'BUY'} signals — closing"
+                        f"  🔄 OPP-EXIT #{ticket} | dir={rec.direction} "
+                        f"streak={streak} momentum={m_score:.2f} → {reason}"
                     )
-                    if self._close_position(ticket, reason="opp_signal_rule"):
+                    if self._close_position(ticket, reason=reason):
                         closed.append(ticket)
         return closed
 
@@ -554,15 +592,21 @@ class TradeExecutor:
         1. Dynamic trailing TP (profit-side mirror):
            Once price has moved TRAIL_TP_ACTIVATE_MULT × trail_gap in profit,
            a "trailing TP" level tracks price from the profit side at
-           TRAIL_TP_GAP_MULT × trail_gap distance.  It only ever moves in the
-           favourable direction (ratchets with the peak), so it triggers only
-           on a genuine reversal, not on noise.  The broker TP is updated to
-           this level each poll.
+           TRAIL_TP_GAP_MULT × trail_gap distance from the PEAK.
+           Gap is 1.2× trail_gap — wide enough to filter noise but close
+           enough to lock in profit on genuine reversals.  The TP only ever
+           moves in the favourable direction (ratchets with the peak).
 
         2. Expanding trailing-stop gap:
-           Once profit >= EXPAND_GAP_THRESHOLD_MULT × trail_gap, the SL gap
-           widens to EXPAND_GAP_MULT × the normal gap.  This keeps the trade
-           alive through strong momentum while still protecting the floor.
+           Once profit >= EXPAND_GAP_THRESHOLD_MULT × TRAIL_ACT_PTS (i.e.
+           2.5× the activation threshold), the SL gap widens to
+           EXPAND_GAP_MULT × normal gap.  Anchoring expansion to the
+           activation threshold (not base_gap) ensures the trade has
+           meaningfully cleared activation before the gap expands.
+
+        3. BUY-side SL fix:
+           Initial pos.sl == 0 is now treated as "no SL yet" on both
+           BUY and SELL sides so the first trail update always fires.
         """
         positions = mt5.positions_get(symbol=self._broker_symbol())
         if not positions:
@@ -597,7 +641,9 @@ class TradeExecutor:
             profit = (price - entry) if is_buy else (entry - price)
 
             # ── Expanding gap ──────────────────────────────────────────────
-            expand_threshold = base_gap * EXPAND_GAP_THRESHOLD_MULT
+            # Expand gap once profit reaches 2.5× the activation threshold.
+            # This keeps momentum runners alive while still protecting the floor.
+            expand_threshold = activate * EXPAND_GAP_THRESHOLD_MULT
             trail_gap = (
                 round(base_gap * EXPAND_GAP_MULT, digits)
                 if profit >= expand_threshold
@@ -608,17 +654,18 @@ class TradeExecutor:
             if profit >= activate:
                 if is_buy:
                     new_sl = round(bid - trail_gap, digits)
-                    if new_sl > pos.sl:
+                    if new_sl > pos.sl or pos.sl == 0:
                         # Also compute trailing TP (profit-side mirror)
                         new_tp = self._trailing_tp_level(
                             ticket, price, trail_gap, is_buy, digits
                         )
                         self._modify_sl(ticket, new_sl, new_tp if new_tp else pos.tp)
+                        _tp_str = f"{new_tp:.3f}" if new_tp else "—"
                         self.log.info(
                             f"  📈 Trail BUY #{ticket} | "
                             f"bid={bid:.3f} SL {pos.sl:.3f}→{new_sl:.3f} "
-                            f"{'(gap×1.6)' if profit >= expand_threshold else ''} "
-                            f"TrailTP={new_tp:.3f if new_tp else '—'}"
+                            f"{'(gap×1.8)' if profit >= expand_threshold else ''} "
+                            f"TrailTP={_tp_str}"
                         )
                 else:
                     new_sl = round(ask + trail_gap, digits)
@@ -627,11 +674,12 @@ class TradeExecutor:
                             ticket, price, trail_gap, is_buy, digits
                         )
                         self._modify_sl(ticket, new_sl, new_tp if new_tp else pos.tp)
+                        _tp_str = f"{new_tp:.3f}" if new_tp else "—"
                         self.log.info(
                             f"  📉 Trail SELL #{ticket} | "
                             f"ask={ask:.3f} SL {pos.sl:.3f}→{new_sl:.3f} "
-                            f"{'(gap×1.6)' if profit >= expand_threshold else ''} "
-                            f"TrailTP={new_tp:.3f if new_tp else '—'}"
+                            f"{'(gap×1.8)' if profit >= expand_threshold else ''} "
+                            f"TrailTP={_tp_str}"
                         )
             else:
                 # Even before SL activates, keep trailing TP peak updated

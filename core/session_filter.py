@@ -6,9 +6,9 @@ SessionFilter — shared gate for both live trading and backtesting.
 SESSION MODES (applies to ALL 3 trading modes: swing, scalp, funded)
 ---------------------------------------------------------------------
   SESSION_MODE values:
-    "LONDON_NY"    — Trade only during London/NY overlap session
-                     Monday 12:00–21:00 UTC  (15:00–00:00 NBI)
-                     This is the most selective mode, highest-quality setups.
+    "LONDON_NY"    — Trade during London open + NY session
+                     Monday 08:00–21:00 UTC  (11:00–00:00 NBI)
+                     Covers London open, London/NY overlap, and NY session.
 
     "ALL_SESSIONS" — Trade during all major sessions Mon–Fri
                      Monday 06:00 UTC  →  Friday 22:00 UTC
@@ -39,13 +39,13 @@ from typing   import Optional
 UTC = timezone.utc
 
 # Session mode identifiers
-SESSION_LONDON_NY    = "LONDON_NY"    # London/NY overlap only (12:00–21:00 UTC)
+SESSION_LONDON_NY    = "LONDON_NY"    # London open + NY session (08:00–21:00 UTC)
 SESSION_ALL_SESSIONS = "ALL_SESSIONS" # All major sessions (06:00–22:00 UTC)
 SESSION_24HR         = "24HR"         # Full forex week (no time filter)
 
 # ── Session hour windows (UTC) ────────────────────────────────────────────────
 # London/NY overlap — used by scalp engine internally AND by session filter
-SCALP_HOUR_START = 12   # London/NY overlap open (UTC)
+SCALP_HOUR_START = 8    # London open (UTC)
 SCALP_HOUR_END   = 21   # NY hard close (UTC)
 
 # All sessions window
@@ -178,6 +178,6 @@ class SessionFilter:
 
     @staticmethod
     def _is_london_ny(utc_dt: datetime) -> bool:
-        """True if inside the 12:00–21:00 UTC London/NY overlap window."""
+        """True if inside the 08:00–21:00 UTC London+NY window."""
         h = utc_dt.hour
         return SCALP_HOUR_START <= h < SCALP_HOUR_END

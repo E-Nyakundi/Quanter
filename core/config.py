@@ -131,14 +131,14 @@ class Config:
     #   "ALL_SESSIONS" — All major sessions: Mon–Fri 06:00–22:00 UTC
     #   "24HR"         — Full forex week (no time filter, weekends still blocked)
     # The GUI session button cycles through these 3 states and writes here.
-    SESSION_MODE = "LONDON_NY"
+    SESSION_MODE = "ALL_SESSIONS"
 
     # Legacy alias kept for backward compatibility with any direct reads.
     # Now derived from SESSION_MODE in system.py — do not set this directly.
     SESSION_FILTER_ENABLED = True
 
     # ── Operating mode ────────────────────────────────────────────────────────
-    MODE                = "swing"   # "swing" | "scalp" | "funded"
+    MODE                = "scalp"   # "swing" | "scalp" | "funded"
 
     # ── Timeframes (swing) ────────────────────────────────────────────────────
     _SWING_TFS = dict(
@@ -200,9 +200,9 @@ class Config:
 
     # ── Risk parameters ───────────────────────────────────────────────────────
     RISK_PERCENT        = 0.75
-    MAX_RISK_PERCENT    = 1.0
-    MIN_RISK_PERCENT    = 0.5
-    MAX_RISK_USD        = 20.0   # hard dollar cap — never risk more than this per trade
+    MAX_RISK_PERCENT    = 3.0
+    MIN_RISK_PERCENT    = 0.05
+    MAX_RISK_USD        = 100.0   # hard dollar cap — never risk more than this per trade
 
     # ── Funded account drawdown limits ────────────────────────────────────────
     FUNDED_MAX_DAILY_DD_PCT    = 4.5
@@ -212,12 +212,17 @@ class Config:
     # (SESSION_MODE is defined above — see first session block)
 
     # ── Trailing stop ─────────────────────────────────────────────────────────
-    TRAIL_DISTANCE_PTS  = 1000
+    TRAIL_DISTANCE_PTS  = 3000
     TRAIL_ACTIVATE_PTS  = 10
     TRAIL_POLL_SECONDS  = 5
 
     # ── Scalp hard lot cap ────────────────────────────────────────────────────
     SCALP_MAX_LOTS      = 10.0
+
+    # ── Bayesian gate kill switch ─────────────────────────────────────────────
+    # False = log-only (default). True = hard gate blocks low-probability paths.
+    # Safe to flip True after ~20 live trades per path bucket.
+    BAYES_GATE_ACTIVE   = False
 
     # ── Structure thresholds (swing) ─────────────────────────────────────────
     # NOTE: MIN_RANGE_POINTS and FVG_MIN_GAP are NOT here — they come from
